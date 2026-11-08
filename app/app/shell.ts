@@ -201,6 +201,12 @@ export function renderShell(root: HTMLElement, { route, page, state, vault, acti
     const isVaultShell = route.shellMode === "vault" && Boolean(vault);
     const mobileNavOpen = Boolean(state.mobileNavOpen);
     const sidebarMarkup = isVaultShell && vault ? sidebarNav(route, vault.id, state) : "";
+    const activeElement = document.activeElement;
+    const shouldRestoreNavigationFocus = activeElement instanceof HTMLElement
+        && root.contains(activeElement)
+        && (activeElement.matches(".topbar__menu, .lk-sidebar-overlay") || Boolean(activeElement.closest(".lk-sidebar")));
+    const navigationToggleLabel = mobileNavOpen ? "Close navigation" : "Open navigation";
+    const navigationToggleIcon = mobileNavOpen ? "close.svg" : "menu.svg";
 
     root.innerHTML = `
         <div class="shell">
@@ -208,8 +214,8 @@ export function renderShell(root: HTMLElement, { route, page, state, vault, acti
                 <div class="topbar__leading">
                     ${isVaultShell
                         ? `
-                            <button class="icon-button topbar__menu" data-action="toggle-nav" aria-label="Open navigation" aria-expanded="${mobileNavOpen ? "true" : "false"}">
-                                <img src="./assets/icons/menu.svg" alt="">
+                            <button class="icon-button topbar__menu" data-action="toggle-nav" aria-label="${navigationToggleLabel}" aria-expanded="${mobileNavOpen ? "true" : "false"}">
+                                <img src="./assets/icons/${navigationToggleIcon}" alt="">
                             </button>
                         `
                         : ""}
@@ -318,4 +324,11 @@ export function renderShell(root: HTMLElement, { route, page, state, vault, acti
     });
 
     page.setup?.(pageRoot);
+
+    if (shouldRestoreNavigationFocus) {
+        const navigationToggle = root.querySelector(".topbar__menu");
+        if (navigationToggle instanceof HTMLButtonElement && navigationToggle.getClientRects().length > 0) {
+            navigationToggle.focus();
+        }
+    }
 }
