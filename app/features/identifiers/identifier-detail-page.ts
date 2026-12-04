@@ -29,9 +29,16 @@ interface IdentifierRecord {
 interface IdentifierDetailProps {
     vault: VaultRecord;
     identifier: IdentifierRecord;
+    getMailbox(): Promise<Mailbox>;
+    provisionMailbox(): Promise<Mailbox>;
 }
 
-export function renderIdentifierDetailPage({ vault, identifier }: IdentifierDetailProps) {
+interface Mailbox {
+    status: string;
+    oobi?: string;
+}
+
+export function renderIdentifierDetailPage({ vault, identifier, getMailbox, provisionMailbox }: IdentifierDetailProps) {
     const witnessPills = identifier.witnesses.length
         ? identifier.witnesses
               .map((witness) => badgeHtml({ label: `${witness.alias} · ${witness.status}`, tone: "neutral" }))
@@ -99,10 +106,10 @@ export function renderIdentifierDetailPage({ vault, identifier }: IdentifierDeta
                             <div class="detail-item">
                                 <dt>OOBI</dt>
                                 <dd class="mono">
-                                    <span>${escapeHtml(identifier.oobi)}</span>
+                                    <span>${escapeHtml(identifier.oobi || "No witnessed OOBI is available.")}</span>
                                     <button class="icon-button icon-button--inline" type="button"
                                             data-copy="${escapeHtml(identifier.oobi)}"
-                                            aria-label="Copy OOBI">
+                                            aria-label="Copy OOBI" ${identifier.oobi ? "" : "disabled"}>
                                         <img src="./assets/icons/copy.svg" alt="" width="16" height="16">
                                     </button>
                                 </dd>
@@ -120,9 +127,38 @@ export function renderIdentifierDetailPage({ vault, identifier }: IdentifierDeta
                         </div>
                     </section>
                 </section>
+                <details class="section-card">
+                    <summary>Delivery settings</summary>
+                    <p role="status" data-delivery></p>
+                    <button type="button" class="button button--secondary" data-provision hidden>Provision mailbox</button>
+                    <label class="field" data-endpoint hidden>Published mailbox OOBI<input readonly></label>
+                </details>
             </section>
         `,
         setup(root: HTMLElement): void {
+            const delivery = root.querySelector<HTMLElement>("[data-delivery]")!;
+            const settings = delivery.closest("details")!;
+            const provision = settings.querySelector<HTMLButtonElement>("[data-provision]")!;
+            const endpoint = settings.querySelector<HTMLLabelElement>("[data-endpoint]")!;
+            async function loadMailbox(create: boolean) {
+                if (provision.disabled) return;
+                provision.disabled = true;
+                delivery.textContent = create ? "Provisioning mailbox…" : "Checking mailbox…";
+                try {
+                    const mailbox = await (create ? provisionMailbox() : getMailbox());
+                    delivery.textContent = mailbox.status === "active" ? "Mailbox active." : mailbox.status === "unavailable"
+                        ? "Complete hosted onboarding to provision a mailbox." : "Provision a mailbox to receive messages for this identifier.";
+                    provision.hidden = mailbox.status === "active" || mailbox.status === "unavailable";
+                    endpoint.hidden = !mailbox.oobi;
+                    endpoint.querySelector("input")!.value = mailbox.oobi || "";
+                } catch (error) {
+                    delivery.textContent = String(error);
+                } finally {
+                    provision.disabled = false;
+                }
+            }
+            settings.ontoggle = () => { if (settings.open) void loadMailbox(false); };
+            provision.onclick = () => { void loadMailbox(true); };
             root.querySelectorAll("[data-copy]").forEach((button) => {
                 if (!(button instanceof HTMLElement)) {
                     return;

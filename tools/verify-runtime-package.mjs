@@ -268,6 +268,36 @@ export async function verifyProduct(productDir, { packageVersion = null } = {}) 
     if (new Set(manifest.files.map(({ path: memberPath }) => memberPath)).size !== content.size) {
         throw new Error('Manifest and ZIP content closure differ.');
     }
+    const closureBytes = content.get('runtime-closure.json');
+    if (closureBytes) {
+        const closure = JSON.parse(closureBytes.toString('utf8'));
+        const closureWheelPaths = new Set();
+        const filesByPath = new Map(manifest.files.map((row) => [row.path, row]));
+        for (const wheel of closure.wheels ?? []) {
+            const wheelPath = `wheels/${wheel.filename}`;
+            closureWheelPaths.add(wheelPath);
+            const fileRow = filesByPath.get(wheelPath);
+            if (!fileRow || fileRow.sha256 !== wheel.sha256 || fileRow.bytes !== wheel.bytes) {
+                throw new Error(`Closure wheel does not match manifest files: ${wheelPath}.`);
+            }
+            const provenanceKey = wheel.normalized_name === 'keri' ? 'keripy' : wheel.normalized_name;
+            if (Object.hasOwn(manifest.provenance.packages, provenanceKey)) {
+                const entry = manifest.provenance.packages[provenanceKey];
+                if (
+                    entry.wheel_filename !== wheel.filename
+                    || entry.wheel_sha256 !== wheel.sha256
+                    || entry.version !== wheel.version
+                ) {
+                    throw new Error(`Provenance package ${provenanceKey} disagrees with runtime-closure.json.`);
+                }
+            }
+        }
+        for (const row of manifest.files) {
+            if (row.path.startsWith('wheels/') && !closureWheelPaths.has(row.path)) {
+                throw new Error(`Packaged wheel is absent from runtime-closure.json: ${row.path}.`);
+            }
+        }
+    }
     const productFiles = [];
     for (const filename of expectedExternal) {
         const payload = await stableRead(root, filename);

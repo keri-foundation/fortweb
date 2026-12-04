@@ -111,6 +111,17 @@ test('a required acceptance step made skippable is rejected', () => {
     );
 });
 
+test('the acceptance marker requires the two-wallet credential test', () => {
+    assertRejected(
+        violationsFor(({ acceptanceAction }) => {
+            acceptanceAction.runs.steps = acceptanceAction.runs.steps.filter(
+                (step) => step.run !== 'npm run test:e2e:two-wallets',
+            );
+        }),
+        'two-wallet credential acceptance',
+    );
+});
+
 test('the acceptance marker keeps a single write site', () => {
     assertRejected(
         violationsFor(({ acceptanceAction }) => {

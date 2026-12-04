@@ -23,7 +23,7 @@ import {
 
 export const digest = '1'.repeat(64);
 
-export function provenance() {
+export function provenance(wheelDigests = null) {
     const packageKeys = {
         hio: ['commit', 'version', 'wheel_filename', 'wheel_sha256'],
         keripy: ['commit', 'metadata_patch_sha256', 'version', 'wheel_filename', 'wheel_sha256'],
@@ -34,13 +34,20 @@ export function provenance() {
         openssl: ['source_sha256', 'version'],
         pysodium: ['conversion_patch_sha256', 'libsodium_source_sha256', 'libsodium_version', 'source_archive_sha256', 'source_commit', 'source_project', 'version', 'wheel_filename', 'wheel_sha256'],
     };
-    const packages = Object.fromEntries(Object.entries(packageKeys).map(([name, keys]) => [
-        name,
-        Object.fromEntries(keys.map((key) => [
-            key,
-            key.includes('sha256') ? digest : (key === 'commit' || key === 'source_commit' ? '1'.repeat(40) : 'fixed'),
-        ])),
-    ]));
+    const packages = Object.fromEntries(Object.entries(packageKeys).map(([name, keys]) => {
+        const wheelFilename = `${name === 'keripy' ? 'keri' : name}-1.0.0-py3-none-any.whl`;
+        return [
+            name,
+            Object.fromEntries(keys.map((key) => {
+                if (key === 'wheel_filename') return [key, wheelFilename];
+                if (key === 'wheel_sha256') return [key, wheelDigests?.get(wheelFilename) ?? digest];
+                if (key.includes('sha256')) return [key, digest];
+                if (key === 'commit' || key === 'source_commit') return [key, '1'.repeat(40)];
+                if (key === 'version') return [key, '1.0.0'];
+                return [key, 'fixed'];
+            })),
+        ];
+    }));
     const runtime = Object.fromEntries([
         'baseline_runtime_source_identity_sha256', 'baseline_runtime_final_verification_sha256',
         'baseline_runtime_canonical_inventory_sha256', 'baseline_runtime_tree_aggregate_sha256',
@@ -89,11 +96,18 @@ export async function writeRuntimeProduct(root, {
     for (let index = 0; index < 3; index += 1) {
         content.set(`payload/${String(index).padStart(3, '0')}.bin`, Buffer.from([index]));
     }
+    const wheelDigests = new Map();
+    for (const wheelName of ['hio', 'keri', 'msgpack', 'cbor2', 'blake3', 'cryptography', 'pysodium']) {
+        const filename = `${wheelName}-1.0.0-py3-none-any.whl`;
+        const bytes = Buffer.from(`fixture-wheel:${filename}\n`);
+        content.set(`wheels/${filename}`, bytes);
+        wheelDigests.set(filename, sha256(bytes));
+    }
     content.set(REQUIREMENTS_PATH, Buffer.from(requirements));
     const rows = [...content].map(([memberPath, data]) => ({
         bytes: data.length, path: memberPath, sha256: sha256(data),
     })).sort((a, b) => Buffer.compare(Buffer.from(a.path), Buffer.from(b.path)));
-    const packageProvenance = provenance();
+    const packageProvenance = provenance(wheelDigests);
     const fortwebCommitSha = packageProvenance.source.fortweb_commit_sha;
     const manifestValue = generateManifest({
         files: rows,

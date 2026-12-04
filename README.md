@@ -2,62 +2,20 @@
 
 Wallet for KERI. This is the universal web wallet based on Python running in the browser (Pyodide WASM).
 
-## Local development (browser)
+## Build and run locally
 
-Pyodide is selected by `pyscript-ci.toml`. The `[fort_runtime_packages]`
-manifest selects the reviewed wheel set and its relative artifact paths. The
-HTTP **document root must be the parent of the `fortweb` directory** (in this
-workspace, that is usually `libs/`).
-
-Do **not** open only `http://127.0.0.1:8765/` against a server rooted at
-`fortweb/app`. Configured runtime paths resolve from the FortWeb application
-base, so a narrower document root returns HTML 404 pages for runtime modules.
-
-From the `fortweb` repo:
+Build and serve a clean checkout with Node.js 20.20.2 and Python 3.12.15.
 
 ```bash
-python3 scripts/serve_local.py
-```
-
-Then use **`http://127.0.0.1:8765/fortweb/app/`** (the script redirects `/` there). Stop with Ctrl+C.
-
-The **SharedArrayBuffer** / PyScript FAQ warning in the console is expected for a plain `http.server`; the app should still load. If wheel fetches fail, confirm nothing else is bound to the same port and that you are not mixing two different server roots in multiple tabs.
-
-## Type checking
-
-FortWeb now has an active TypeScript conversion lane for the runtime seam and the smallest adjacent app helpers.
-
-This does **not** change the browser runtime path, bundling model, or local serve path. The browser still loads `.js` files from `app/`, but the first converted runtime files now use `.ts` as the source of truth and emit `.js` back into the same runtime path.
-
-From the `fortweb` repo:
-
-```bash
-export FORTWEB_RUNTIME_SOURCE_MANIFEST=path/to/pyodide-314-wheelhouse/manifest.json
-export FORTWEB_RUNTIME_SOURCE_MANIFEST_SHA256=<reviewed-manifest-sha256>
+npm ci
+npm run prepare:runtime
 npm run build:runtime
-npm run typecheck
-npm run test:e2e
+python3 scripts/serve_local.py --runtime-dir dist/runtime --port 8765 --no-open
 ```
 
-The source manifest must remain inside the repository and match the reviewed
-Pyodide 314 wheelhouse manifest. The builder does not use private execution
-state as an implicit source input.
+Open [the wallet](http://127.0.0.1:8765/fortweb/app/). Run `npm run typecheck` to check the TypeScript sources.
 
-CI and clean checkouts acquire the runtime source from an explicit HTTPS archive:
-
-```bash
-python3 scripts/acquire_runtime_source.py \
-  --url "$FORTWEB_RUNTIME_SOURCE_URL" \
-  --sha256 "$FORTWEB_RUNTIME_SOURCE_ARCHIVE_SHA256" \
-  --manifest-sha256 "$FORTWEB_RUNTIME_SOURCE_MANIFEST_SHA256" \
-  --output build/runtime-source
-export FORTWEB_RUNTIME_SOURCE_MANIFEST=build/runtime-source/manifest.json
-```
-
-The archive must contain the reviewed manifest plus its `runtime/` and
-`wheelhouse/` inputs. The acquisition command verifies the archive digest, the
-explicit manifest digest, and every selected runtime and wheel artifact before
-the builder can use it.
+The prepare command downloads the pinned Pyodide baseline and composes the IPEX wheelhouse. It checks the SHA-256 digest of the manifest and each input. Move an older `build/runtime-source` aside before preparing a different version. The build reads `build/runtime-source/manifest.json` and writes the app and its runtime to `dist/runtime`. Use the [input lock](ci/ipex-runtime-source.json) to review the selected versions and hashes.
 
 ## Offline runtime package
 
@@ -69,9 +27,12 @@ fortweb-runtime-0.0.0.zip.sha256
 fortweb-release.json
 ```
 
-Build a product from the selected source manifest and verified runtime:
+The package records the Node.js executable digest. To reproduce the same ZIP, use the same Node.js binary. CI uses the official Linux x64 build. Install the verified Python build dependency in a virtual environment before packaging.
 
 ```bash
+python3 -m venv .venv
+. .venv/bin/activate
+python3 -m pip install --no-index --no-deps --find-links build/runtime-source/wheelhouse packaging
 npm run package:runtime -- --python python3 --output-dir dist/package
 ```
 
@@ -122,6 +83,17 @@ The runtime canary, lifecycle, and source-wheelhouse suites use
 `serve_runtime_browser.py` mode and explicit runtime, inventory, source, and
 evidence paths. The runtime workflow shows the complete CI invocation for each
 suite.
+
+The two-wallet test uses Git, curl, tar, uv 0.13.4, and the native libsodium library. On Ubuntu, install `libsodium-dev`. On macOS, install `libsodium` with Homebrew. After building the runtime, install Chromium and run the test.
+
+```bash
+npx playwright install --only-shell chromium
+npm run test:e2e:two-wallets
+```
+
+The test requests a credential, approves issuance, accepts the grant, and checks the credential ID in both wallets after both browser processes restart. It also declines a second grant. To use a running KF stack, set `FORTWEB_LIVE_BOOT_URL` and run `npm run test:e2e:prepared-runtime -- --grep @two-wallet-acceptance`.
+
+For a manual exchange with Locksmith, open the FortWeb holder's local identifier and expand **Delivery settings** to provision its mailbox or copy its published OOBI. Add each wallet's mailbox OOBI to **Remote Identifiers** in the other wallet before sending. Import the same issuer-signature credential schema in both wallets. In FortWeb, open **Credentials → Received Credentials → Request credential…** to start the exchange with the Locksmith issuer.
 
 Current smoke coverage:
 

@@ -131,6 +131,73 @@ class WalletServiceTrafficTest(unittest.IsolatedAsyncioTestCase):
             await self.transporting.fetch_response("https://service.example/redirect")
         self.assertEqual(raised.exception.code, "NETWORK_ERROR")
 
+    async def test_post_cesr_omits_forbidden_content_length_header(self):
+        class FakeHeaders(dict):
+            def set(self, key, value):
+                self[key] = value
+
+        self.transporting.js.Headers = types.SimpleNamespace(new=FakeHeaders)
+        self.transporting.js.Uint8Array = types.SimpleNamespace(new=lambda buf: buf)
+        self.response = types.SimpleNamespace(
+            status=200,
+            headers={},
+            arrayBuffer=self._empty_buffer,
+        )
+        await self.transporting.post_cesr("https://service.example/", body=b"{}", destination="BDest")
+        await self.transporting.post_cesr_stream("https://service.example/", ims=b"{}", destination="BDest")
+        self.assertEqual(len(self.calls), 2)
+        for _url, options in self.calls:
+            self.assertNotIn("Content-Length", options.headers)
+            self.assertEqual(options.headers["Content-Type"], "application/cesr")
+            self.assertEqual(options.headers["CESR-DESTINATION"], "BDest")
+
+    async def _empty_buffer(self):
+        return types.SimpleNamespace(to_py=lambda: memoryview(b""))
+
+
+class BoundKfReplyTest(unittest.TestCase):
+    def test_requires_parser_accepted_reply_for_this_request_recipient(self):
+        transporting = _load_module()
+        last = types.SimpleNamespace(
+            said="EReply", pre="BBoot", raw=b"reply",
+            ked={"t": "exn", "r": "/operations/status", "ri": "EAccount",
+                 "a": {"request_said": "ERequest"}},
+        )
+        transporting._split_cesr_stream = lambda _: [last]
+        transporting._kf_reply_parser_version = lambda _: object()
+        transporting._new_kf_reply_parser_context = lambda *_args, **_kwargs: (
+            None, types.SimpleNamespace(processEscrows=lambda: None), None, None,
+        )
+        transporting._consume_cesr_reply = lambda *_args, **_kwargs: None
+        transporting._restore_sender_kever_from_state = lambda *_args: None
+        accepted = {("EReply",): last}
+        hby = types.SimpleNamespace(
+            kevers={"BBoot": object()}, db=types.SimpleNamespace(
+                exns=types.SimpleNamespace(get=lambda keys: accepted.get(keys)),
+            ),
+        )
+
+        def read():
+            return transporting.parse_cesr_reply(
+                hby, b"reply", "", expected_route="/operations/status", expected_sender="BBoot",
+                expected_request_said="ERequest", expected_receiver="EAccount",
+            )
+
+        self.assertEqual(read()["payload"], {"request_said": "ERequest"})
+        for name in ("unverified", "different request", "different recipient"):
+            with self.subTest(name=name):
+                accepted[("EReply",)] = last
+                last.ked["a"]["request_said"] = "ERequest"
+                last.ked["ri"] = "EAccount"
+                if name == "unverified":
+                    accepted.clear()
+                elif name == "different request":
+                    last.ked["a"]["request_said"] = "EOther"
+                else:
+                    last.ked["ri"] = "EOther"
+                with self.assertRaisesRegex(RuntimeFault, "verified reply bound"):
+                    read()
+
 
 if __name__ == "__main__":
     unittest.main()

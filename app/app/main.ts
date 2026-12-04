@@ -20,6 +20,8 @@ import {
 import { isFixtureRoute, loadFixture } from "../fixtures/fixture-router.js";
 import { renderFixtureIndexPage } from "../fixtures/fixture-index-page.js";
 import { installGlobalHandlers } from "../runtime/global-handlers.js";
+import { showToast } from "../ui/composites/toast.js";
+import { credentialsHref } from "./router.js";
 import { METHODS } from "../runtime/method-catalog.js";
 import { postLog } from "../runtime/logger.js";
 import {
@@ -135,6 +137,16 @@ const bridge = createRuntimeBridge({
     workerUrl: runtimeOriginContract?.workerUrl ?? new URL("../runtime/wallet-worker.py", import.meta.url),
     configUrl: runtimeOriginContract?.configUrl ?? new URL("../../pyscript-ci.toml", import.meta.url),
     runtimeOriginContract,
+    onCredentialReceived(vaultId, aid) {
+        if (!isUnlocked(vaultId)) return;
+        showToast({ message: "New credential activity.", actionLabel: "Review", onAction() {
+            if (!isUnlocked(vaultId)) return;
+            sessionStorage.setItem(`credentials.identifier.${vaultId}`, aid);
+            const href = credentialsHref(vaultId, "activity");
+            if (window.location.hash === href) void render();
+            else navigate(href);
+        } });
+    },
 });
 const session = createSessionStore({
     vaultSummary: null,
@@ -194,7 +206,8 @@ function rememberCoreRoute(route: Route): void {
         route.name === "identifier-detail" ||
         route.name === "remotes" ||
         route.name === "remote-detail" ||
-        route.name === "settings"
+        route.name === "settings" ||
+        route.name === "credentials"
     ) {
         session.rememberCoreRoute(vaultId, window.location.hash || identifiersHref(vaultId));
     }

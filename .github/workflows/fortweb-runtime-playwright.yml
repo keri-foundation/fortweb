@@ -9,15 +9,15 @@ on:
     inputs:
       runtime_source_url:
         description: Public HTTPS URL for the reviewed runtime source archive
-        required: true
+        required: false
         type: string
       runtime_source_archive_sha256:
         description: SHA-256 digest of the runtime source archive
-        required: true
+        required: false
         type: string
       runtime_source_manifest_sha256:
         description: SHA-256 digest of manifest.json inside the source archive
-        required: true
+        required: false
         type: string
 
 concurrency:
@@ -30,7 +30,7 @@ permissions:
 jobs:
   fortweb-runtime-playwright:
     name: FortWeb Runtime and Playwright
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -38,13 +38,13 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '20.20.2'
           cache: 'npm'
 
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: '3.12.15'
 
       # The reviewed runtime source pin, the runtime tree, and the canonical
       # package are produced by the shared producer action, so this workflow and

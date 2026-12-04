@@ -4,6 +4,7 @@ import { lstat, mkdir, mkdtemp, open, readdir, realpath, rm, writeFile } from 'n
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import runtimeSource from '../ci/ipex-runtime-source.json' with { type: 'json' };
 import { promisify } from 'node:util';
 
 import { createDeterministicZip } from './deterministic-zip.mjs';
@@ -97,8 +98,8 @@ async function captureSource() {
 function parseArgs(argv) {
     const values = {
         '--runtime-dir': path.join(REPO, 'dist/runtime'),
-        '--source-manifest': process.env.FORTWEB_RUNTIME_SOURCE_MANIFEST ?? '',
-        '--source-manifest-sha256': process.env.FORTWEB_RUNTIME_SOURCE_MANIFEST_SHA256 ?? '',
+        '--source-manifest': process.env.FORTWEB_RUNTIME_SOURCE_MANIFEST ?? 'build/runtime-source/manifest.json',
+        '--source-manifest-sha256': process.env.FORTWEB_RUNTIME_SOURCE_MANIFEST_SHA256 ?? runtimeSource.manifest_sha256,
         '--python': process.env.FORTWEB_PYTHON ?? 'python3',
         '--package-version': process.env.FORTWEB_PACKAGE_VERSION ?? DEFAULT_PACKAGE_VERSION,
         '--output-dir': '', '--ref': '',
@@ -128,11 +129,29 @@ async function main() {
     if (!declared?.baseline || !declared?.packages || !declared?.toolchain || !declared?.consumers) {
         throw new Error('source manifest must contain the declared package provenance');
     }
+    const seenProvenanceWheels = new Set();
     for (const [name, item] of Object.entries(declared.packages)) {
-        if (!item.wheel_filename) continue;
+        const hasFilename = Object.hasOwn(item ?? {}, 'wheel_filename');
+        const hasSha256 = Object.hasOwn(item ?? {}, 'wheel_sha256');
+        if (hasFilename !== hasSha256) {
+            throw new Error(`package provenance must specify both wheel_filename and wheel_sha256: ${name}`);
+        }
+        if (!hasFilename) continue;
+        if (seenProvenanceWheels.has(item.wheel_filename)) {
+            throw new Error(`duplicate wheel_filename in package provenance: ${item.wheel_filename}`);
+        }
+        seenProvenanceWheels.add(item.wheel_filename);
         const wheel = sourceManifest.wheels.find((row) => row.filename === item.wheel_filename);
         if (!wheel || wheel.sha256 !== item.wheel_sha256 || wheel.version !== item.version) {
             throw new Error(`package provenance does not match the source wheel: ${name}`);
+        }
+    }
+    for (const wheel of sourceManifest.wheels) {
+        const provenanceKey = wheel.normalized_name === 'keri' ? 'keripy' : wheel.normalized_name;
+        if (!Object.hasOwn(declared.packages, provenanceKey)) continue;
+        const item = declared.packages[provenanceKey];
+        if (item.wheel_filename !== wheel.filename || item.wheel_sha256 !== wheel.sha256 || item.version !== wheel.version) {
+            throw new Error(`source wheel does not match declared package provenance: ${provenanceKey}`);
         }
     }
     const source = await captureSource();

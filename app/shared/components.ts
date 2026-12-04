@@ -77,9 +77,10 @@ interface PaginatedTableOptions<Row> {
     collapseHeadingOnMobile?: boolean;
     searchPlaceholder?: string;
     addButtonText?: string;
+    showAddInEmptyState?: boolean;
     columns?: TableColumn[];
     rows: Row[];
-    rowActions?: TableAction[];
+    rowActions?: TableAction[] | ((row: Row) => TableAction[]);
     itemsPerPage?: number;
     emptyTitle?: string;
     emptyText?: string;
@@ -439,10 +440,15 @@ export function renderPaginatedTable<Row>(opts: PaginatedTableOptions<Row>): Pag
         emptyText = "Nothing has been stored for this view yet.",
     } = opts;
 
-    const hasActions = rowActions.length > 0;
+    const hasActions = typeof rowActions === "function" || rowActions.length > 0;
+    const actionsFor = (row: Row) => typeof rowActions === "function" ? rowActions(row) : rowActions;
     const allColumns = hasActions ? [...columns, { key: "_actions", label: "Actions", width: "100px" }] : columns;
     const safeTitleTag = titleTag === "h1" ? "h1" : "h2";
     const sectionClassName = collapseHeadingOnMobile ? "lk-table-section lk-table-section--collapse-heading-mobile" : "lk-table-section";
+    const emptyAction = opts.showAddInEmptyState && !rows.length && addButtonText;
+    const addButton = addButtonText ? `<button class="button button--primary lk-table-header__action" type="button" data-table-add>
+        <img src="${emptyAction && icon ? icon : "./assets/icons/add.svg"}" alt="" width="18" height="18" style="filter:brightness(0) invert(1);">
+        ${escapeHtml(addButtonText)}</button>` : "";
 
     const html = `
         <section class="${sectionClassName}">
@@ -461,10 +467,7 @@ export function renderPaginatedTable<Row>(opts: PaginatedTableOptions<Row>): Pag
                             <input type="text" class="lk-search-bar__input" placeholder="${escapeHtml(searchPlaceholder)}" data-table-search>
                             <button type="button" class="lk-search-bar__clear" data-table-search-clear aria-label="Clear search" hidden><img src="./assets/icons/close.svg" alt="" width="14" height="14"></button>
                         </div>
-                        ${addButtonText
-            ? `<button class="button button--primary lk-table-header__action" type="button" data-table-add><img src="./assets/icons/add.svg" alt="" width="18" height="18" style="filter:brightness(0) invert(1);"> ${escapeHtml(addButtonText)}</button>`
-            : ""
-        }
+                        ${emptyAction ? "" : addButton}
                     </div>
                 </div>
                 <div class="lk-table-wrap">
@@ -477,8 +480,11 @@ export function renderPaginatedTable<Row>(opts: PaginatedTableOptions<Row>): Pag
                         <tbody data-table-body></tbody>
                     </table>
                 </div>
+                ${emptyAction ? `<div class="lk-table-empty-action">
+                    <div><h2>${icon ? `<img src="${icon}" alt="" width="40" height="40">` : ""}${escapeHtml(emptyTitle)}</h2>${addButton}</div>
+                </div>` : ""}
                 <div class="lk-table-stack" data-table-stack></div>
-                <div class="lk-table-footer">
+                <div class="lk-table-footer"${emptyAction ? " hidden" : ""}>
                     <span class="lk-table-footer__count" data-table-count></span>
                     <div class="lk-table-footer__pagination" data-table-pagination></div>
                 </div>
@@ -532,9 +538,9 @@ export function renderPaginatedTable<Row>(opts: PaginatedTableOptions<Row>): Pag
                     <dd class="${column.key === "prefix" || column.key === "lastEventDigest" ? "mono" : ""}">${displayValue(row, column)}</dd>
                 </div>
             `).join("");
-            const actionsHtml = rowActions.length
+            const actionsHtml = hasActions
                 ? `<div class="stack-card__actions">
-                    ${rowActions.map((action) => `
+                    ${actionsFor(row).map((action) => `
                         <button class="button button--ghost stack-card__action-button" type="button" data-action-key="${action.key}" data-row-idx="${rowIdx}">
                             ${action.icon ? `<img src="${action.icon}" alt="" width="16" height="16">` : ""}
                             <span>${escapeHtml(action.label)}</span>
@@ -588,6 +594,7 @@ export function renderPaginatedTable<Row>(opts: PaginatedTableOptions<Row>): Pag
             const pageRows = filteredRows.slice(start, start + itemsPerPage);
 
             if (!pageRows.length) {
+                if (emptyAction) return;
                 tbody.innerHTML = `
                     <tr class="lk-table__empty-row">
                         <td class="lk-table__empty-cell" colspan="${allColumns.length}">
@@ -626,7 +633,7 @@ export function renderPaginatedTable<Row>(opts: PaginatedTableOptions<Row>): Pag
                                 <img src="./assets/icons/more_vert.svg" alt="" width="20" height="20">
                             </button>
                             <div class="lk-skewer-menu" data-skewer-menu="${start + idx}">
-                                ${rowActions.map((action) => `<button class="lk-skewer-menu__item" data-action-key="${action.key}" data-row-idx="${start + idx}">${action.icon ? `<img src="${action.icon}" alt="" width="18" height="18">` : ""} ${escapeHtml(action.label)}</button>`).join("")}
+                                ${actionsFor(row).map((action) => `<button class="lk-skewer-menu__item" data-action-key="${action.key}" data-row-idx="${start + idx}">${action.icon ? `<img src="${action.icon}" alt="" width="18" height="18">` : ""} ${escapeHtml(action.label)}</button>`).join("")}
                             </div>
                         </td>`
                         : "";

@@ -20,19 +20,7 @@ The eventual pull request description must retain this attribution and the no-ch
 
 ## Current producer inputs
 
-The public producer captures FortWeb's current source, including working
-changes. Use the published HIO 0.7.20 source archive, whose release tag points
-to commit `92cd92e3c7dbf34577c2128c68eec75669ff833f`, and Keripy webbaser commit
-`8ec740aec6dd349471056fea909828fbb6c3ea1b` with its direct `hio==0.7.20`
-dependency. Both source inputs build without a patch. The compiled baseline remains the
-accepted Pyodide 314 wheelhouse. See the build document for the input format
-and commands.
-
-`tools/package-runtime.mjs` verifies current source and runtime bytes before it
-produces the ZIP, sidecar, and release metadata. A source, runtime, wheel,
-harness, or package change requires fresh products and evidence. The
-[runtime source archive](https://github.com/keri-foundation/fortweb/releases/tag/runtime-source-pyodide-314-hio-0.7.20-20260910)
-is published. CI pins its URL and both archive and manifest digests.
+The producer builds from the [IPEX runtime source lock](../ci/ipex-runtime-source.json). It uses the released Pyodide baseline and the selected replacement wheels. Both CI and the local build verify the same final manifest digest. Follow the [build instructions](../README.md#build-and-run-locally) to reproduce the runtime.
 
 ## Mobile consumer handoff
 
