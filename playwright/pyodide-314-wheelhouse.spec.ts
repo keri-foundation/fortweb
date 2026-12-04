@@ -58,6 +58,7 @@ type WorkerResult = {
 };
 
 type Manifest = {
+    package_provenance: { packages: { openssl: { version: string } } };
     runtime: { pyodide: string; python: string; emscripten: string; abi: string; core_files: string[] };
     install_order: string[];
     wheels: Array<{ filename: string; normalized_name: string; version: string; sha256: string; bytes: number }>;
@@ -242,8 +243,8 @@ test("@smoke Wheelhouse loads the exact Python 3.14 wheelhouse in a clean worker
             opslimit: 2,
             memlimit: 67_108_864,
         }));
-        expect(report.cryptography.version).toBe("50.0.0");
-        expect(report.cryptography.openssl).toContain("OpenSSL 3.6.2");
+        expect(report.cryptography.version).toBe(manifest.wheels.find((wheel) => wheel.normalized_name === "cryptography")?.version);
+        expect(report.cryptography.openssl).toContain(`OpenSSL ${manifest.package_provenance.packages.openssl.version} `);
         expect(report.cryptography.curves.p256).toEqual({
             iterations: 50,
             compressed_public_key: "036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",

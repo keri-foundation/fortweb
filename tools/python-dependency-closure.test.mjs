@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const PROJECT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const PYTHON = path.join(PROJECT_DIR, '.venv-pyodide-314/bin/python');
+const PYTHON = process.env.FORTWEB_PYTHON ?? 'python3';
 const VERIFIER = path.join(PROJECT_DIR, 'scripts/verify_runtime_tree.py');
 const RUNTIME = path.resolve(process.env.FORTWEB_RUNTIME_DIR ?? path.join(PROJECT_DIR, 'dist/runtime'));
 
@@ -20,10 +20,13 @@ test('independent artifact verifier proves the complete active dependency closur
     assert.equal(report.ok, true);
     assert.equal(report.wheel_count, 34);
     assert.equal(report.dependency_edge_count, 43);
-    assert.deepEqual(report.dependency_exclusions, [
-        { owner: 'hio', requirement: 'lmdb>=1.7.5' },
-        { owner: 'keri', requirement: 'lmdb==2.1.1' },
-    ]);
+    const closure = JSON.parse(readFileSync(path.join(RUNTIME, 'runtime-closure.json'), 'utf8'));
+    assert.equal(closure.wheels.some((row) => row.normalized_name === 'lmdb'), false);
+    assert.deepEqual(report.dependency_exclusions, closure.dependency_exclusions);
+    assert.deepEqual(report.dependency_exclusions.map((row) => row.owner), ['hio', 'keri']);
+    for (const row of report.dependency_exclusions) {
+        assert.match(row.requirement, /^lmdb(?:\s|$|[(=<>!~;])/i);
+    }
 });
 
 test('packaged loader enforces exact installed distributions and typed exclusions', () => {

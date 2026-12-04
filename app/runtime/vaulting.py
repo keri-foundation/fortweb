@@ -30,6 +30,7 @@ class RuntimeFault(Exception):
 _CONFIG: dict = {}
 _STATE = None
 _REGISTRY = None
+_MAX_SCHEMA_BYTES = 256 * 1024
 
 
 def configure_runtime(
@@ -307,7 +308,7 @@ def _vault_id_for_alias(alias: str, existing_ids: set[str]):
     return candidate
 
 
-async def _build_vault_state(record, *, bran: str = ""):
+async def _build_vault_state(record, *, bran: str = "", storage_opener=None):
     await _ensure_runtime_packages()
     modules = load_modules()
     keeper = modules["webkeeping"].WebKeeper(name=record["storageName"])
@@ -315,10 +316,12 @@ async def _build_vault_state(record, *, bran: str = ""):
     kf_state_subdb = _CONFIG["kf_state_subdb"]
     if kf_state_subdb not in baser.SubDbNames:
         baser.SubDbNames = [*baser.SubDbNames, kf_state_subdb]
+    baser.SubDbNames = list(dict.fromkeys([*baser.SubDbNames, "mbxr.", "ipxo.", "ipxi.", "scis."]))
+    opener = storage_opener if storage_opener is not None else _CONFIG["storage_opener"]
     cf = NullConfiger()
     try:
-        await keeper.reopen(storageOpener=_CONFIG["storage_opener"])
-        await baser.reopen(storageOpener=_CONFIG["storage_opener"])
+        await keeper.reopen(storageOpener=opener)
+        await baser.reopen(storageOpener=opener)
         hby = modules["habbing"].Habery(
             name=record["storageName"],
             ks=keeper,
@@ -328,6 +331,12 @@ async def _build_vault_state(record, *, bran: str = ""):
             salt=record["rootSalt"],
             bran=bran or None,
         )
+        if getattr(hby, "kvy", None) is not None:
+            try:
+                import ipex_wallet
+                ipex_wallet.enable_kram(hby)
+            except ImportError:
+                pass
     except BaseException as error:
         for store in (baser, keeper):
             try:
@@ -411,6 +420,9 @@ async def close_state(*, clear: bool = False):
         return
 
     state = _STATE
+    receiver = state.pop("ipex_receiver", None)
+    if receiver is not None:
+        await receiver.close()
     await close_habery(state["hby"], clear=clear)
     if _STATE is state:
         _STATE = None
@@ -460,6 +472,35 @@ def _require_vault_id(params):
     return require_text(params.get("vaultId"), field="Vault")
 
 
+def _witness_oobi(hab):
+    kever = hab.kever
+    event = kever.serder
+    if not kever.wits or not hab.db.fullyWitnessed(event):
+        return ""
+
+    receipts = hab.db.wigs.get(keys=(event.preb, event.saidb))
+    receipted = {receipt.index for receipt in receipts}
+    # Use the witness set at the current event, not a stale endpoint assignment.
+    for index, witness in enumerate(kever.wits):
+        if index not in receipted:
+            continue
+        for scheme in ("https", "http"):
+            url = hab.fetchUrl(eid=witness, scheme=scheme)
+            if not url or any(c.isspace() for c in url):
+                continue
+            try:
+                endpoint = urlparse(url)
+                port = endpoint.port
+            except ValueError:
+                continue
+            if (endpoint.scheme == scheme and endpoint.hostname
+                    and port != 0 and endpoint.username is None
+                    and endpoint.path in ("", "/") and not endpoint.params
+                    and not endpoint.query and not endpoint.fragment):
+                return f"{scheme}://{endpoint.netloc}/oobi/{hab.pre}/witness/{witness}"
+    return ""
+
+
 def _identifier_record(hab):
     witness_count = len(hab.kever.wits)
     if witness_count == 0:
@@ -486,7 +527,7 @@ def _identifier_record(hab):
         "statusTone": status_tone,
         "kelEvents": hab.kever.sn + 1,
         "lastEventDigest": hab.kever.serder.said,
-        "oobi": "",
+        "oobi": _witness_oobi(hab),
         "witnesses": [{"alias": wit, "status": "Configured"} for wit in hab.kever.wits],
     }
 
@@ -792,6 +833,89 @@ def _vault_summary(state):
     }
 
 
+def schema_issuer(db, said):
+    value = db.getVal(db.env.open_db("scis."), said.encode())
+    return bytes(value).decode() if value else ""
+
+
+def _set_schema_issuer(hby, said, issuer):
+    if not isinstance(issuer, str) or (issuer and hby.habByPre(issuer) is None):
+        raise RuntimeFault("VALIDATION", "Select a local issuer for this schema.")
+    hby.db.setVal(hby.db.env.open_db("scis."), said.encode(), issuer.encode())
+
+
+def _schema_summary(db, schemer):
+    summary = {"said": schemer.said, "title": schemer.sed.get("title", "")}
+    for field in ("version", "description"):
+        if field in schemer.sed:
+            summary[field] = schemer.sed[field]
+    issuer = schema_issuer(db, schemer.said)
+    if issuer:
+        summary["issuer"] = issuer
+    return summary
+
+
+def _unique_schema_members(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate schema member")
+    return result
+
+
+def _reject_json_constant(value):
+    raise ValueError(f"Invalid JSON constant: {value}")
+
+
+async def _dispatch_schema(method, params, state):
+    db = state["hby"].db
+    catalog = db.schema
+    if method == "schemas.list":
+        summaries = [_schema_summary(db, schemer) for _, schemer in catalog.getTopItemIter()]
+        return {"schemas": sorted(summaries, key=lambda item: (_sort_key(item["title"]), item["said"]))}
+
+    if method in ("schemas.get", "schemas.setIssuer"):
+        said = require_text(params.get("said"), field="Schema SAID")
+        schemer = catalog.get((said,))
+        if schemer is None:
+            raise RuntimeFault("NOT_FOUND", "Schema was not found in this vault.")
+        if method == "schemas.setIssuer":
+            _set_schema_issuer(state["hby"], said, params.get("issuer"))
+            await db.flush()
+    else:  # schemas.importJson
+        document = params.get("document")
+        too_large = "Schema document must be 256 KiB or smaller."
+        if not isinstance(document, str):
+            raise RuntimeFault("VALIDATION", "Schema document must be JSON text.")
+        if len(document) > _MAX_SCHEMA_BYTES:
+            raise RuntimeFault("VALIDATION", too_large)
+        modules = state["modules"]
+        try:
+            raw = document.encode("utf-8")
+            if len(raw) > _MAX_SCHEMA_BYTES:
+                raise RuntimeFault("VALIDATION", too_large)
+            parsed = json.loads(document, object_pairs_hook=_unique_schema_members,
+                                parse_constant=_reject_json_constant)
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("$id"), str):
+                raise ValueError("A schema must have a declared SAID.")
+            # The raw constructor verifies the declared SAID instead of replacing it.
+            # Schemer also checks the JSON schema itself; no schema references are fetched.
+            schemer = modules["scheming"].Schemer(raw=raw)
+        except (modules["kering"].KeriError, ValueError, TypeError, RecursionError) as exc:
+            raise RuntimeFault("VALIDATION", "Schema must be valid JSON Schema with a matching SAID.") from exc
+
+        if "issuer" in params:
+            _set_schema_issuer(state["hby"], schemer.said, params["issuer"])
+        catalog.put((schemer.said,), schemer)
+        try:
+            import ipex_wallet
+            ipex_wallet.process_escrows(state["hby"])
+        except ImportError:
+            pass
+        await db.flush()
+
+    return {"schema": {**_schema_summary(db, schemer), "definition": schemer.sed}}
+
+
 async def dispatch(method: str, params: dict):
     if method == "vaults.list":
         registry = await ensure_registry()
@@ -860,6 +984,9 @@ async def dispatch(method: str, params: dict):
                 "runtimeStatus": "Browser vault worker open over WebBaser and WebKeeper.",
             }
         }
+
+    if method in {"schemas.list", "schemas.get", "schemas.importJson", "schemas.setIssuer"}:
+        return await _dispatch_schema(method, params, state)
 
     modules = state["modules"]
     hby = state["hby"]
@@ -982,6 +1109,11 @@ async def dispatch(method: str, params: dict):
             if alias:
                 update["alias"] = alias
             organizer.update(resolved_aid, update)
+            try:
+                import ipex_wallet
+                ipex_wallet.process_escrows(hby)
+            except ImportError:
+                pass
 
             reopened = await persist_and_reload()
             reopened_organizer = reopened["modules"]["organizing"].Organizer(hby=reopened["hby"])

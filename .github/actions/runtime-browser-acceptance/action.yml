@@ -48,7 +48,7 @@ runs:
 
     - name: Install Playwright browsers
       shell: bash
-      run: npx playwright install --only-shell chromium
+      run: npx playwright install --with-deps --only-shell chromium
 
     # Deliberately not the plain `test:e2e` script: it carries a pretest hook that
     # rebuilds the runtime, which would accept a freshly built runtime instead of the one
@@ -56,6 +56,16 @@ runs:
     - name: Run application Playwright tests against the prepared runtime
       shell: bash
       run: npm run test:e2e:prepared-runtime
+
+    - name: Install KF service prerequisites
+      shell: bash
+      run: |
+        sudo apt-get install -y libsodium-dev
+        python3 -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.4
+
+    - name: Issue, accept, and reopen a credential in two wallets
+      shell: bash
+      run: npm run test:e2e:two-wallets
 
     - name: Run isolated runtime canary
       shell: bash

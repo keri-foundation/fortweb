@@ -50,6 +50,8 @@ sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
 "./app/runtime/vaulting.py" = "./vaulting.py"
 "./app/runtime/transporting.py" = "./transporting.py"
 "./app/runtime/onboarding.py" = "./onboarding.py"
+"./app/runtime/mailbox_transport.py" = "./mailbox_transport.py"
+"./app/runtime/ipex_wallet.py" = "./ipex_wallet.py"
 '''
 
 

@@ -5,6 +5,8 @@ import { renderIdentifierDetailPage } from "../features/identifiers/identifier-d
 import { renderIdentifiersPage } from "../features/identifiers/identifiers-page.js";
 import { renderRemoteDetailPage } from "../features/remotes/remote-detail-page.js";
 import { renderRemotesPage } from "../features/remotes/remotes-page.js";
+import { renderSchemasPage } from "../features/credentials/schemas-page.js";
+import { METHODS } from "../runtime/method-catalog.js";
 import { renderSettingsPage } from "../features/settings/settings-page.js";
 import { renderUnlockPage } from "../features/vaults/unlock-page.js";
 import { renderVaultPickerPage } from "../features/vaults/vault-picker-page.js";
@@ -18,6 +20,7 @@ type IdentifiersPageProps = Parameters<typeof renderIdentifiersPage>[0];
 type IdentifierDetailProps = Parameters<typeof renderIdentifierDetailPage>[0];
 type RemotesPageProps = Parameters<typeof renderRemotesPage>[0];
 type RemoteDetailProps = Parameters<typeof renderRemoteDetailPage>[0];
+type SchemasPageProps = Parameters<typeof renderSchemasPage>[0];
 type SettingsPageProps = Parameters<typeof renderSettingsPage>[0];
 type KfIdentifiersPageProps = Parameters<typeof renderKfIdentifiersPage>[0];
 type WitnessOverviewProps = Parameters<typeof renderWitnessOverviewPage>[0];
@@ -128,10 +131,18 @@ export async function loadPage({
     }
 
     if (route.name === "identifier-detail") {
+        const params = { vaultId: route.params.vaultId, aid: route.params.aid };
+        type Mailbox = Awaited<ReturnType<IdentifierDetailProps["getMailbox"]>>;
         return {
             page: renderIdentifierDetailPage({
                 vault: assumeType<IdentifierDetailProps["vault"]>(findVault(route.params.vaultId)),
                 identifier: assumeType<IdentifierDetailProps["identifier"]>(pageData.identifier),
+                async getMailbox() {
+                    return (await bridge.request<{ mailbox: Mailbox }>(METHODS.kfAccountMailboxGet, params)).mailbox;
+                },
+                async provisionMailbox() {
+                    return (await bridge.request<{ mailbox: Mailbox }>(METHODS.kfAccountMailboxProvision, params, 120_000)).mailbox;
+                },
             }),
             vault: findVault(route.params.vaultId),
         };
@@ -163,6 +174,34 @@ export async function loadPage({
                 remote: assumeType<RemoteDetailProps["remote"]>(pageData.remote),
             }),
             vault: findVault(route.params.vaultId),
+        };
+    }
+
+    if (route.name === "credentials") {
+        const vaultId = route.params.vaultId ?? "";
+        const vault = findVault(vaultId);
+        return {
+            page: renderSchemasPage({
+                vaultId,
+                section: route.params.section,
+                schemas: assumeType<SchemasPageProps["schemas"]>(pageData.schemas || []),
+                ipex: {
+                    remotes: assumeType<SchemasPageProps["ipex"]["remotes"]>(pageData.remotes || []),
+                    identifiers: assumeType<SchemasPageProps["ipex"]["identifiers"]>(pageData.identifiers || []),
+                    request<T extends RecordValue>(method: string, params: RecordValue, timeoutMs?: number) {
+                        return bridge.request<T>(method, { ...params, vaultId }, timeoutMs);
+                    },
+                },
+                async getSchema(said) {
+                    const { schema } = await bridge.request(METHODS.schemasGet, { vaultId, said });
+                    return assumeType<Awaited<ReturnType<SchemasPageProps["getSchema"]>>>(schema);
+                },
+                async importSchema(document, issuer) {
+                    const { schema } = await bridge.request(METHODS.schemasImport, { vaultId, document, issuer });
+                    return assumeType<Awaited<ReturnType<SchemasPageProps["importSchema"]>>>(schema);
+                },
+            }),
+            vault,
         };
     }
 

@@ -30,6 +30,7 @@ const PRODUCER_CONTRACT_SUITES = [
     'tools/direct-cli.test.mjs',
 ];
 const DUPLICATED_ACCEPTANCE_COMMANDS = [
+    'npm run test:e2e:two-wallets',
     'npm run test:e2e:runtime-canary',
     'npm run test:e2e:runtime-lifecycle',
     'npm run test:e2e:wheelhouse',
@@ -175,6 +176,12 @@ export function findPublicationContractViolations({ packageWorkflow, acceptanceA
     if (markerStepId) {
         require(Boolean(markerStep), `the acceptance action must contain a step with id "${markerStepId}"`);
     }
+
+    const twoWallets = findStep(acceptanceSteps, (step) => stepRunText(step).trim() === 'npm run test:e2e:two-wallets');
+    require(
+        twoWallets && acceptanceSteps.indexOf(twoWallets) < acceptanceSteps.indexOf(markerStep),
+        'two-wallet credential acceptance must run before the acceptance marker',
+    );
 
     const writeSites = [];
     for (const step of acceptanceSteps) {

@@ -1,4 +1,6 @@
 import {
+    credentialsHref,
+    type CredentialSection,
     homeHref,
     identifiersHref,
     kfHomeHref,
@@ -14,6 +16,7 @@ interface RouteRecord {
     name: string;
     shellMode?: string;
     navMode?: string;
+    params?: { section?: CredentialSection };
 }
 
 interface PageRecord {
@@ -67,6 +70,24 @@ function isCoreActive(routeName: string, target: string): boolean {
 }
 
 function coreSidebarNav(route: RouteRecord, vaultId: string): string {
+    if (route.name === "credentials") {
+        const sections: [CredentialSection, string, string][] = [
+            ["issued", "Issued Credentials", "out-badge.svg"],
+            ["received", "Received Credentials", "in-badge.svg"],
+            ["activity", "Activity", "swap_horiz.svg"],
+            ["schema", "Schema", "schema.svg"],
+        ];
+        return `<div class="lk-sidebar-shell" data-nav-shell>
+            <nav class="lk-sidebar" aria-label="Credentials">
+                <a class="lk-sidebar__back" href="${identifiersHref(vaultId)}">
+                    <img src="./assets/icons/arrow_back.svg" alt="" width="24" height="24">Back
+                </a>
+                <div class="lk-sidebar__nav">${sections.map(([section, label, icon]) =>
+                    menuButtonHtml({ label, icon: `./assets/icons/${icon}`, href: credentialsHref(vaultId, section),
+                        active: section === route.params?.section })).join("")}</div>
+            </nav>
+        </div>`;
+    }
     const links: MenuLinkConfig[] = [
         {
             label: "Identifiers",
@@ -89,8 +110,8 @@ function coreSidebarNav(route: RouteRecord, vaultId: string): string {
         {
             label: "Credentials",
             icon: "./assets/icons/badge.svg",
-            href: "#",
-            disabled: true,
+            href: credentialsHref(vaultId),
+            active: isCoreActive(route.name, "credentials"),
         },
         {
             label: "Settings",
@@ -200,9 +221,9 @@ export function renderShell(root: HTMLElement, { route, page, state, vault, acti
                 <div class="topbar__actions" role="toolbar" aria-label="Shell actions">
                     ${isVaultShell && vault
                         ? `
-                            <button class="icon-button" type="button" aria-label="Notifications unavailable in this slice" disabled>
+                            <a class="icon-button" href="${credentialsHref(vault.id, "activity")}" aria-label="Credential notifications">
                                 <img src="./assets/icons/notifications.svg" alt="">
-                            </button>
+                            </a>
                             <a class="icon-button" href="${settingsHref(vault.id)}" aria-label="Settings">
                                 <img src="./assets/icons/settings.svg" data-hover-src="./assets/icons/settings-hover.svg" alt="">
                             </a>

@@ -86,7 +86,11 @@ const FIXTURES: Record<string, FixtureFactory> = {
     }),
 
     "identifier-detail": () => ({
-        page: renderIdentifierDetailPage({ vault: fixtureVault, identifier: fixtureIdentifiers[0] }),
+        page: renderIdentifierDetailPage({
+            vault: fixtureVault, identifier: fixtureIdentifiers[0],
+            getMailbox: async () => ({ status: "unavailable" }),
+            provisionMailbox: async () => { throw new Error("The fixture has no mailbox provider."); },
+        }),
         vault: fixtureVault,
         route: { name: "identifier-detail", shellMode: "vault", navMode: "core", path: "/_fixtures/identifier-detail", params: { vaultId: FIXTURE_VAULT_ID_CONST, aid: fixtureIdentifiers[0].aid } },
     }),

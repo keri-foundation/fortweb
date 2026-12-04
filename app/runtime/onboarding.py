@@ -5,10 +5,11 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import struct
 import time
 from dataclasses import dataclass, field
-from urllib.parse import quote, urlencode, urljoin, urlparse
+from urllib.parse import quote, urlencode, urljoin, urlparse, urlsplit
 from uuid import uuid4
 
 import transporting
@@ -61,6 +62,7 @@ class KfVaultState:
     witness_auths: list[dict] = field(default_factory=list)
     watcher_eid: str = ""
     failure_reason: str = ""
+    mailboxes: dict[str, dict] = field(default_factory=dict)
 
 
 def _kf_state_store(hby):
@@ -289,9 +291,14 @@ def _msg_own_inception(hab):
     return hab.makeOwnInception()
 
 
-def _iter_hab_kel_messages(hab):
+def _iter_hab_kel_messages(hab, *, gvrsn=None):
     messages = {}
-    for msg in hab.db.clonePreIter(pre=hab.pre):
+    cloned = (
+        hab.db.clonePreIter(pre=hab.pre, gvrsn=gvrsn)
+        if gvrsn is not None
+        else hab.db.clonePreIter(pre=hab.pre)
+    )
+    for msg in cloned:
         raw = bytes(msg)
         serder = vaulting.load_modules()["serdering"].SerderKERI(raw=raw)
         sn = int(getattr(serder, "sn", serder.ked.get("s", 0)) or 0)
@@ -595,7 +602,7 @@ def _get_non_witness_receipts(db, pre: str, said: str):
     return []
 
 
-def _promote_non_witness_receipt(hab, witness: dict, said: str):
+def _promote_non_witness_receipt(hab, witness: dict, said: str, wits):
     rows = _get_non_witness_receipts(hab.db, hab.pre, said)
     if not rows:
         return False
@@ -605,7 +612,6 @@ def _promote_non_witness_receipt(hab, witness: dict, said: str):
         return False
 
     witness_eid = str(witness.get("eid", "") or "")
-    wits = list(getattr(getattr(hab, "kever", None), "wits", []) or [])
     if not witness_eid or witness_eid not in wits:
         return False
 
@@ -624,7 +630,7 @@ def _promote_non_witness_receipt(hab, witness: dict, said: str):
     return False
 
 
-def _ingest_witness_receipt_fallback(hab, witness: dict, raw_bytes: bytes):
+def _ingest_witness_receipt_fallback(hab, witness: dict, raw_bytes: bytes, wits):
     modules = vaulting.load_modules()
     receipt = modules["serdering"].SerderKERI(raw=raw_bytes)
     if receipt.ilk != "rct":
@@ -636,7 +642,6 @@ def _ingest_witness_receipt_fallback(hab, witness: dict, raw_bytes: bytes):
         return False
 
     witness_eid = str(witness.get("eid", "") or "")
-    wits = list(getattr(getattr(hab, "kever", None), "wits", []) or [])
     if witness_eid not in wits:
         return False
 
@@ -821,7 +826,8 @@ async def _register_with_witness(hab, witness: dict):
     }
 
 
-async def _submit_witness_rotation_receipt(hab, witness: dict, auth_header: str, msg: bytes):
+async def _submit_witness_receipt(hab, witness: dict, auth_header: str, msg: bytes):
+    event = vaulting.load_modules()["serdering"].SerderKERI(raw=msg)
     body, attachment = transporting._split_cesr_message(msg)
     headers = {
         "Content-Type": transporting.CESR_CONTENT_TYPE,
@@ -845,19 +851,78 @@ async def _submit_witness_rotation_receipt(hab, witness: dict, auth_header: str,
         detail = raw_bytes.decode("utf-8", errors="ignore").strip() or f"HTTP {response.status}"
         raise vaulting.RuntimeFault(
             "NETWORK_ERROR",
-            f"Witness {witness['eid']} rejected the rotation event: {detail}",
+            f"Witness {witness['eid']} rejected the key event: {detail}",
         )
 
+    _store_witness_receipt(hab, witness, event, raw_bytes)
+
+
+def _store_witness_receipt(hab, witness, event, raw_bytes):
+    receipt = vaulting.load_modules()["serdering"].SerderKERI(raw=raw_bytes)
+    if receipt.ilk != "rct" or (receipt.pre, receipt.sn, receipt.said) != (hab.pre, event.sn, event.said):
+        raise vaulting.RuntimeFault("BAD_RESPONSE", "Witness returned a receipt for a different key event.")
     hab.psr.parseOne(
         ims=bytearray(raw_bytes),
         version=transporting._kf_reply_parser_version(raw_bytes),
     )
     if getattr(hab.psr, "kvy", None) is not None:
         hab.psr.kvy.processEscrows()
-    if not _get_witness_receipts(hab.db, hab.pre, hab.kever.serder.said):
-        _promote_non_witness_receipt(hab, witness, hab.kever.serder.said)
-    if not _get_witness_receipts(hab.db, hab.pre, hab.kever.serder.said):
-        _ingest_witness_receipt_fallback(hab, witness, raw_bytes)
+    witnesses = [wit.qb64 for wit in hab.kvy.fetchWitnessState(hab.pre, event.sn)]
+    if witness["eid"] not in witnesses:
+        raise vaulting.RuntimeFault("VALIDATION", "The recipient did not witness this key event.")
+    index = witnesses.index(witness["eid"])
+    if index not in {sig.index for sig in hab.db.wigs.get((hab.pre, event.said))}:
+        if not _promote_non_witness_receipt(hab, witness, event.said, witnesses):
+            _ingest_witness_receipt_fallback(hab, witness, raw_bytes, witnesses)
+
+
+async def collect_credential_receipts(hby, hab, event, *, recover=False):
+    """Request receipts at the configured witnesses of this exact issuer event."""
+    threshold = hab.kvy.fetchEstEvent(hab.pre, event.sn).bner.num
+    witnesses = [w.qb64 for w in hab.kvy.fetchWitnessState(hab.pre, event.sn)]
+    def receipted():
+        return {sig.index for sig in hab.db.wigs.get((hab.pre, event.said))}
+
+    if len(receipted()) >= threshold:
+        return
+    record = _load_kf_state(hby)
+    if record.account_aid != hab.pre:
+        raise ValueError("Witness authentication is missing for this issuer.")
+    auths = {entry["eid"]: entry["totpSeed"] for entry in record.witness_auths}
+    message = hab.msgOwnEvent(sn=event.sn, gvrsn=event.gvrsn or event.pvrsn)
+    errors = []
+    for index, eid in enumerate(witnesses):
+        if len(receipted()) >= threshold:
+            break
+        if index in receipted():
+            continue
+        url = hab.fetchUrl(eid=eid, scheme="https") or hab.fetchUrl(eid=eid, scheme="http")
+        if not url:
+            continue
+        witness = {"eid": eid, "witnessUrl": url}
+        try:
+            transporting._validate_service_url(url)
+            if recover:
+                # An older event can already have a receipt on the witness. Ask by exact digest.
+                query = urlencode({"pre": hab.pre, "said": event.said})
+                response = await transporting.fetch_response(
+                    urljoin(url.rstrip("/") + "/", "/receipts") + "?" + query,
+                    headers={transporting.CESR_DESTINATION_HEADER: eid}, timeout_ms=_CONFIG["cesr_timeout_ms"],
+                )
+                if int(response.status) == 200:
+                    _store_witness_receipt(hab, witness, event, await transporting.response_bytes(response))
+                if index in receipted():
+                    continue
+                if witnesses != list(hab.kever.wits) or threshold != hab.kever.toader.num:
+                    errors.append(f"Event {event.sn} needs its original witness configuration.")
+                    continue
+            if eid in auths:
+                await _submit_witness_receipt(hab, witness, _witness_auth_header(auths[eid]), message)
+        except vaulting.RuntimeFault as exc:
+            errors.append(str(exc))
+    if len(receipted()) < threshold:
+        detail = " ".join(errors) or "Check the issuer's witness configuration."
+        raise ValueError(f"Witness receipts {len(receipted())} of {threshold}. {detail}")
 
 
 async def _rotate_kf_account_to_witnesses(
@@ -889,7 +954,7 @@ async def _rotate_kf_account_to_witnesses(
 
     for witness in witnesses:
         auth_header = _witness_auth_header(str(witness.get("totpSeed", "") or ""))
-        await _submit_witness_rotation_receipt(hab, witness, auth_header, rotation_msg)
+        await _submit_witness_receipt(hab, witness, auth_header, rotation_msg)
 
     wigs = _get_witness_receipts(hab.db, hab.pre, hab.kever.serder.said)
     if len(wigs) < hab.kever.toader.num:
@@ -1457,18 +1522,242 @@ async def _run_kf_onboarding(
     }
 
 
+def _mailbox_recipient(hby, aid):
+    recipient = hby.habByPre(aid)
+    group_hab = vaulting.load_modules()["habbing"].GroupHab
+    if (recipient is None or isinstance(recipient, group_hab) or not recipient.accepted
+            or hby.habByName(recipient.name) is not recipient):
+        raise vaulting.RuntimeFault("CONFLICT", "Mailbox setup requires an accepted local single identifier.")
+    return recipient
+
+
+def _mailbox_view(hby, record, recipient):
+    entry = record.mailboxes.get(recipient.pre)
+    if entry is None:
+        return {
+            "status": "empty" if record.status == "onboarded" else "unavailable",
+            "recipientAid": recipient.pre,
+        }
+    if entry.get("status") == "active":
+        eid, url = entry["eid"], entry["url"]
+        if _accepted_mailbox_route(hby, recipient.pre, eid, url):
+            return dict(entry)
+    return {"status": "pending", "recipientAid": recipient.pre}
+
+
+def _accepted_mailbox_route(hby, recipient_aid, eid, url):
+    end = hby.db.ends.get(keys=(recipient_aid, "mailbox", eid))
+    location = hby.db.locs.get(keys=(eid, urlsplit(url).scheme))
+    return end is not None and end.allowed and location is not None and location.url == url
+
+
+def _mailbox_allocation(mailbox, *, recipient_aid):
+    if (not isinstance(mailbox, dict) or mailbox.get("status") != "active"
+            or mailbox.get("recipient_aid") != recipient_aid
+            or not isinstance(mailbox.get("mailbox_id"), str) or not mailbox["mailbox_id"]
+            or not isinstance(mailbox.get("eid"), str) or not re.fullmatch(r"[A-Za-z0-9_-]+", mailbox["eid"])):
+        raise vaulting.RuntimeFault("BAD_RESPONSE", "Boot returned an invalid mailbox allocation.")
+
+    url = mailbox.get("url")
+    try:
+        location = urlsplit(url) if isinstance(url, str) else None
+        port = location.port if location is not None else None
+    except ValueError:
+        location = None
+    if (location is None or location.scheme not in {"http", "https"} or not location.hostname
+            or port == 0 or location.username is not None or location.path not in {"", "/"}
+            or location.query or location.fragment or any(c.isspace() for c in url)):
+        raise vaulting.RuntimeFault("BAD_RESPONSE", "Mailbox location must be an HTTP service root.")
+
+    eid = mailbox["eid"]
+    root = url.rstrip("/")
+    operator_oobi = f"{root}/oobi/{eid}/controller"
+    if not isinstance(mailbox.get("oobis"), list) or operator_oobi not in mailbox["oobis"]:
+        raise vaulting.RuntimeFault("BAD_RESPONSE", "Boot returned no mailbox operator OOBI at the signed location.")
+    return {
+        "status": "active",
+        "recipientAid": recipient_aid,
+        "eid": eid,
+        "url": url,
+        "oobi": f"{root}/oobi/{recipient_aid}/mailbox/{eid}",
+        "mailboxId": mailbox["mailbox_id"],
+    }
+
+
+async def _mailbox_boot_request(hby, record, account, surfaces, route, payload):
+    return (await transporting.send_kf_exn(
+        hby, account, surface_name="account",
+        surface_url=transporting.require_kf_surface_url(surfaces, "account"),
+        route=route, payload=payload,
+        destination=record.boot_server_aid, expected_sender=record.boot_server_aid,
+        expected_ilks=("exn",), require_bound_reply=True,
+    ))["payload"]
+
+
+async def _wait_for_mailbox_allocation(hby, record, account, recipient, surfaces, operation):
+    operation_id = operation.get("operation_id") if isinstance(operation, dict) else None
+    if not isinstance(operation_id, str) or not operation_id:
+        raise vaulting.RuntimeFault("BAD_RESPONSE", "Boot returned an invalid mailbox operation.")
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 40
+    while True:
+        if (not isinstance(operation, dict) or operation.get("operation_id") != operation_id
+                or operation.get("requester") != account.pre or operation.get("subject") != recipient.pre
+                or operation.get("kind") != "mailbox_create"):
+            raise vaulting.RuntimeFault("BAD_RESPONSE", "Boot returned an operation for a different requested mailbox.")
+        state = operation.get("state")
+        if state == "succeeded":
+            result = operation.get("result", {})
+            return result.get("mailbox", {}) if isinstance(result, dict) else {}
+        if state == "failed":
+            raise vaulting.RuntimeFault("CONFLICT", str(operation.get("last_error") or "Mailbox allocation failed."))
+        if state not in {"pending", "running"}:
+            raise vaulting.RuntimeFault("BAD_RESPONSE", "Boot returned an invalid mailbox operation state.")
+        if loop.time() >= deadline:
+            raise vaulting.RuntimeFault("TIMEOUT", "Mailbox allocation is still pending. Retry setup to resume it.")
+        await asyncio.sleep(0.5)
+        reply = await _mailbox_boot_request(
+            hby, record, account, surfaces, "/operations/status", {"operation_id": operation_id},
+        )
+        operation = reply.get("operation")
+
+
+async def _read_mailbox_introduction(oobi, *, wait_for_publication=False):
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 6
+    while True:
+        response = await transporting.fetch_response(oobi, timeout_ms=_CONFIG["cesr_timeout_ms"])
+        if int(response.status) == 200:
+            return await transporting.response_bytes(response)
+        if int(response.status) != 404 or not wait_for_publication or loop.time() >= deadline:
+            raise vaulting.RuntimeFault(
+                "BAD_RESPONSE", f"Mailbox introduction is unavailable (HTTP {response.status})."
+            )
+        await asyncio.sleep(0.25)
+
+
+def _parse_mailbox_introduction(hby, raw):
+    if not raw:
+        raise vaulting.RuntimeFault("BAD_RESPONSE", "Mailbox returned an empty introduction.")
+    modules = vaulting.load_modules()
+    modules["parsing"].Parser(
+        kvy=hby.kvy, rvy=hby.rvy, local=False,
+        version=transporting._kf_reply_parser_version(raw),
+    ).parse(ims=bytearray(raw))
+    hby.kvy.processEscrows()
+    hby.rvy.processEscrowReply()
+
+
+class _MemoryStorage(dict):
+    async def sync(self):
+        return None
+
+
+async def _verify_mailbox_introduction(raw, mailbox, *, recipient=None):
+    async def open_memory_storage(_namespace):
+        return _MemoryStorage()
+
+    name = f"fortweb-mailbox-readback-{uuid4().hex}"
+    reader = (await vaulting._build_vault_state({
+        "storageName": name, "rootSalt": vaulting._generate_root_salt(),
+    }, storage_opener=open_memory_storage))["hby"]
+    try:
+        _parse_mailbox_introduction(reader, raw)
+        eid, url = mailbox["eid"], mailbox["url"]
+        location = reader.db.locs.get(keys=(eid, urlsplit(url).scheme))
+        if eid not in reader.kevers or location is None or location.url != url:
+            raise vaulting.RuntimeFault("BAD_RESPONSE", "Mailbox location has no matching signed operator reply.")
+        if recipient is not None:
+            accepted = reader.kevers.get(recipient.pre)
+            if (accepted is None or accepted.serder.said != recipient.kever.serder.said
+                    or not _accepted_mailbox_route(reader, recipient.pre, eid, url)):
+                raise vaulting.RuntimeFault("BAD_RESPONSE", "Mailbox did not publish this recipient's signed route and current KEL.")
+    finally:
+        await vaulting.close_habery(reader, clear=True)
+
+
+async def _provision_mailbox(hby, record, recipient, surfaces):
+    account = _require_kf_account_hab(hby, record)
+    account = _mailbox_recipient(hby, account.pre)
+    if not record.boot_server_aid:
+        raise vaulting.RuntimeFault("CONFLICT", "The KF account has no verified Boot service.")
+    current = _mailbox_view(hby, record, recipient)
+    if current["status"] == "active":
+        return current
+
+    record.mailboxes.setdefault(recipient.pre, {"status": "pending"})
+    _save_kf_state(hby, record)
+    await hby.db.flush()
+
+    modules = vaulting.load_modules()
+    version = modules["kering"].Vrsn_2_0
+    account_url = transporting.require_kf_surface_url(surfaces, "account")
+    for hab in {item.pre: item for item in (account, recipient)}.values():
+        for event in hby.db.cloneDelegation(hab.kever, gvrsn=version):
+            await transporting.send_kf_event(account_url, event, destination=record.boot_server_aid)
+        await transporting._ensure_surface_keystate(
+            hab, surface_name="account", surface_url=account_url, destination=record.boot_server_aid,
+        )
+    attributes = {"account_aid": account.pre, "recipient_aid": recipient.pre}
+    binding, _ = transporting._make_exchange_serder(
+        modules, sender=recipient.pre, destination=record.boot_server_aid,
+        route="/mailbox/bind", payload=attributes,
+    )
+    payload = await _mailbox_boot_request(
+        hby, record, account, surfaces, "/account/mailboxes/create",
+        {**attributes, "binding": recipient.endorse(binding, last=False, framed=True).decode("utf-8")},
+    )
+    operation = payload.get("operation")
+    allocation = (
+        await _wait_for_mailbox_allocation(hby, record, account, recipient, surfaces, operation)
+        if operation is not None else payload.get("mailbox")
+    )
+    mailbox = _mailbox_allocation(allocation, recipient_aid=recipient.pre)
+    operator_oobi = f"{mailbox['url'].rstrip('/')}/oobi/{mailbox['eid']}/controller"
+    await _verify_mailbox_introduction(await _read_mailbox_introduction(operator_oobi), mailbox)
+
+    for event in hby.db.cloneDelegation(recipient.kever, gvrsn=version):
+        await transporting.send_kf_event(mailbox["url"], event, destination=mailbox["eid"])
+    for event in _iter_hab_kel_messages(recipient, gvrsn=version):
+        await transporting.send_kf_event(mailbox["url"], event, destination=mailbox["eid"])
+    authorization = recipient.makeEndRole(
+        eid=mailbox["eid"], role="mailbox", version=version, pvrsn=version, gvrsn=version,
+    )
+    await transporting.send_kf_event(mailbox["url"], authorization, destination=mailbox["eid"])
+
+    public = await _read_mailbox_introduction(mailbox["oobi"], wait_for_publication=True)
+    await _verify_mailbox_introduction(public, mailbox, recipient=recipient)
+    _parse_mailbox_introduction(hby, public)
+    if not _accepted_mailbox_route(hby, recipient.pre, mailbox["eid"], mailbox["url"]):
+        raise vaulting.RuntimeFault("BAD_RESPONSE", "The local vault could not retain the published mailbox route.")
+    record.mailboxes[recipient.pre] = mailbox
+    _save_kf_state(hby, record)
+    await hby.db.flush()
+    return mailbox
+
+
 async def dispatch(method: str, params: dict):
     state = vaulting.require_open_state(vaulting.require_text(params.get("vaultId"), field="Vault"))
     modules = state["modules"]
     hby = state["hby"]
     organizer = modules["organizing"].Organizer(hby=hby)
 
+    if method in {"kf.account.mailbox.get", "kf.account.mailbox.provision"}:
+        recipient = _mailbox_recipient(hby, vaulting.require_text(params.get("aid"), field="Identifier"))
+        record = _load_kf_state(hby)
+        if method == "kf.account.mailbox.get":
+            return {"mailbox": _mailbox_view(hby, record, recipient)}
+        surfaces = transporting.coerce_kf_surface_config(
+            params.get("surfaceConfig"), fallback_boot_url=record.boot_url,
+        )
+        return {"mailbox": await _provision_mailbox(hby, record, recipient, surfaces)}
+
     if method == "kf.bootstrap.get":
         record = _load_kf_state(hby)
         raw_surface_config = params.get("surfaceConfig")
         surface_config = transporting.coerce_kf_surface_config(
             raw_surface_config,
-            fallback_boot_url=record.boot_url,
+            fallback_boot_url=params.get("bootUrl") or record.boot_url,
         )
 
         try:
@@ -1498,7 +1787,7 @@ async def dispatch(method: str, params: dict):
         record = _load_kf_state(hby)
         surface_config = transporting.coerce_kf_surface_config(
             params.get("surfaceConfig"),
-            fallback_boot_url=record.boot_url,
+            fallback_boot_url=params.get("bootUrl") or record.boot_url,
         )
         account_aid = str(params.get("accountAid") or "").strip()
         return await _run_kf_onboarding(

@@ -23,6 +23,7 @@ export interface RouteDataResult {
     remote?: RecordValue;
     remotes?: RecordValue[];
     settings?: RecordValue;
+    schemas?: RecordValue[];
     watcherError?: string;
     watchers?: RecordValue[];
     witnessError?: string;
@@ -54,6 +55,14 @@ export async function loadRouteData({ bridge, route }: RouteDataLoaderContext): 
             vaultId: route.params.vaultId,
             aid: route.params.aid,
         });
+    }
+
+    if (route.name === "credentials") {
+        const vaultId = route.params.vaultId ?? "";
+        const { schemas } = await bridge.request<{ schemas: RecordValue[] }>(METHODS.schemasList, { vaultId });
+        const { identifiers } = await bridge.request<{ identifiers: RecordValue[] }>(METHODS.identifiersList, { vaultId });
+        const { remotes } = await bridge.request<{ remotes: RecordValue[] }>(METHODS.remotesList, { vaultId });
+        return { schemas, identifiers, remotes };
     }
 
     if (route.name === "settings") {

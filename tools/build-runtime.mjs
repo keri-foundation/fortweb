@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, realpathSync } from 'node:fs';
 import {
     lstat,
     mkdir,
@@ -11,6 +11,8 @@ import {
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import runtimeSource from '../ci/ipex-runtime-source.json' with { type: 'json' };
+import { inflateRawSync } from 'node:zlib';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_DIR = path.resolve(__dirname, '..');
@@ -33,10 +35,406 @@ const CORE_FILES = Object.freeze([
     'python_stdlib.zip',
     'pyodide-lock.json',
 ]);
-const DEPENDENCY_EXCLUSIONS = Object.freeze([
-    Object.freeze({ owner: 'hio', requirement: 'lmdb>=1.7.5' }),
-    Object.freeze({ owner: 'keri', requirement: 'lmdb==2.1.1' }),
+const ALLOWED_LMDB_EXCLUSION_OWNERS = new Set(['hio', 'keri']);
+const TARGET_MARKER_ENVIRONMENT = Object.freeze({
+    python_version: '3.14',
+    python_full_version: '3.14.2',
+    implementation_name: 'cpython',
+    implementation_version: '3.14.2',
+    platform_python_implementation: 'CPython',
+    os_name: 'posix',
+    sys_platform: 'emscripten',
+    platform_machine: 'wasm32',
+    platform_system: 'Emscripten',
+    platform_release: '',
+    platform_version: '',
+    extra: '',
+});
+const VERSION_MARKER_VARIABLES = new Set([
+    'python_version',
+    'python_full_version',
+    'implementation_version',
 ]);
+
+function readWheelMetadataText(wheelBytes, filename) {
+    if (!Buffer.isBuffer(wheelBytes) || wheelBytes.length < 22) {
+        throw new Error(`wheel archive is truncated: ${filename}`);
+    }
+    const minEocd = Math.max(0, wheelBytes.length - 22 - 65535);
+    let eocdOffset = -1;
+    for (let offset = wheelBytes.length - 22; offset >= minEocd; offset -= 1) {
+        if (
+            wheelBytes.readUInt32LE(offset) === 0x06054b50
+            && offset + 22 + wheelBytes.readUInt16LE(offset + 20) === wheelBytes.length
+        ) {
+            eocdOffset = offset;
+            break;
+        }
+    }
+    if (eocdOffset === -1) {
+        throw new Error(`wheel archive is missing ZIP end of central directory: ${filename}`);
+    }
+    const entryCount = wheelBytes.readUInt16LE(eocdOffset + 10);
+    const centralSize = wheelBytes.readUInt32LE(eocdOffset + 12);
+    const centralOffset = wheelBytes.readUInt32LE(eocdOffset + 16);
+    if (centralOffset + centralSize > eocdOffset) {
+        throw new Error(`wheel archive has invalid central directory extent: ${filename}`);
+    }
+
+    const matches = [];
+    let cursor = centralOffset;
+    for (let index = 0; index < entryCount; index += 1) {
+        if (cursor + 46 > eocdOffset || wheelBytes.readUInt32LE(cursor) !== 0x02014b50) {
+            throw new Error(`wheel archive has malformed central directory header: ${filename}`);
+        }
+        const method = wheelBytes.readUInt16LE(cursor + 10);
+        const compressedSize = wheelBytes.readUInt32LE(cursor + 20);
+        const uncompressedSize = wheelBytes.readUInt32LE(cursor + 24);
+        const nameLength = wheelBytes.readUInt16LE(cursor + 28);
+        const extraLength = wheelBytes.readUInt16LE(cursor + 30);
+        const commentLength = wheelBytes.readUInt16LE(cursor + 32);
+        const localOffset = wheelBytes.readUInt32LE(cursor + 42);
+        const nameStart = cursor + 46;
+        const nameEnd = nameStart + nameLength;
+        const nextCursor = nameEnd + extraLength + commentLength;
+        if (nextCursor > centralOffset + centralSize) {
+            throw new Error(`wheel archive central entry exceeds bounds: ${filename}`);
+        }
+        const memberName = wheelBytes.subarray(nameStart, nameEnd).toString('utf8');
+        if (memberName.endsWith('.dist-info/METADATA') && memberName.split('/').length === 2) {
+            matches.push({ memberName, method, compressedSize, uncompressedSize, localOffset });
+        }
+        cursor = nextCursor;
+    }
+    if (matches.length !== 1) {
+        throw new Error(`wheel must contain exactly one METADATA member: ${filename}`);
+    }
+
+    const entry = matches[0];
+    if (entry.localOffset + 30 > centralOffset || wheelBytes.readUInt32LE(entry.localOffset) !== 0x04034b50) {
+        throw new Error(`wheel METADATA local header is invalid: ${filename}`);
+    }
+    const localNameLength = wheelBytes.readUInt16LE(entry.localOffset + 26);
+    const localExtraLength = wheelBytes.readUInt16LE(entry.localOffset + 28);
+    const dataStart = entry.localOffset + 30 + localNameLength + localExtraLength;
+    const dataEnd = dataStart + entry.compressedSize;
+    if (dataEnd > centralOffset) {
+        throw new Error(`wheel METADATA payload exceeds bounds: ${filename}`);
+    }
+    const compressed = wheelBytes.subarray(dataStart, dataEnd);
+    let payload;
+    if (entry.method === 0) {
+        payload = compressed;
+    } else if (entry.method === 8) {
+        payload = inflateRawSync(compressed);
+    } else {
+        throw new Error(`unsupported ZIP compression method ${entry.method} for ${filename}`);
+    }
+    if (payload.length !== entry.uncompressedSize) {
+        throw new Error(`wheel METADATA uncompressed size mismatch: ${filename}`);
+    }
+    return payload.toString('utf8');
+}
+
+export function parseWheelMetadata(wheelBytes, filename) {
+    const text = readWheelMetadataText(wheelBytes, filename);
+    const lines = text.split(/\r?\n/);
+    let name = '';
+    let version = '';
+    const requiresDist = [];
+    let currentHeader = '';
+    let currentValue = '';
+
+    const flush = () => {
+        if (!currentHeader) return;
+        const lower = currentHeader.toLowerCase();
+        if (lower === 'name') {
+            name = currentValue;
+        } else if (lower === 'version') {
+            version = currentValue;
+        } else if (lower === 'requires-dist') {
+            requiresDist.push(currentValue);
+        }
+        currentHeader = '';
+        currentValue = '';
+    };
+
+    for (const line of lines) {
+        if (line === '') {
+            break;
+        }
+        if (/^[ \t]/.test(line)) {
+            if (!currentHeader) {
+                throw new Error(`malformed continuation line in wheel METADATA: ${filename}`);
+            }
+            currentValue += `\n${line}`;
+            continue;
+        }
+        flush();
+        const colon = line.indexOf(':');
+        if (colon <= 0) {
+            throw new Error(`malformed header line in wheel METADATA: ${filename}`);
+        }
+        currentHeader = line.slice(0, colon).trim();
+        currentValue = line.slice(colon + 1).trim();
+    }
+    flush();
+
+    if (!name || !version) {
+        throw new Error(`wheel METADATA missing Name or Version: ${filename}`);
+    }
+    return { name, version, requiresDist };
+}
+
+function parseVersionTuple(value) {
+    const match = /^(\d+(?:\.\d+)*)/.exec(value.trim());
+    if (!match) {
+        throw new Error(`unsupported PEP 508 version literal: ${value}`);
+    }
+    return match[1].split('.').map((segment) => Number.parseInt(segment, 10));
+}
+
+function compareVersions(left, right) {
+    const a = parseVersionTuple(left);
+    const b = parseVersionTuple(right);
+    const length = Math.max(a.length, b.length);
+    for (let index = 0; index < length; index += 1) {
+        const diff = (a[index] ?? 0) - (b[index] ?? 0);
+        if (diff !== 0) {
+            return diff;
+        }
+    }
+    return 0;
+}
+
+function tokenizeMarker(marker) {
+    const tokens = [];
+    let index = 0;
+    while (index < marker.length) {
+        if (/\s/.test(marker[index])) {
+            index += 1;
+            continue;
+        }
+        const char = marker[index];
+        if (char === '(' || char === ')') {
+            tokens.push({ type: char, value: char });
+            index += 1;
+            continue;
+        }
+        if (char === "'" || char === '"') {
+            const quote = char;
+            const end = marker.indexOf(quote, index + 1);
+            if (end === -1) {
+                throw new Error(`unterminated string in marker: ${marker}`);
+            }
+            tokens.push({ type: 'string', value: marker.slice(index + 1, end) });
+            index = end + 1;
+            continue;
+        }
+        const opMatch = /^(===|==|!=|<=|>=|~=|<|>)/.exec(marker.slice(index));
+        if (opMatch) {
+            tokens.push({ type: 'op', value: opMatch[1] });
+            index += opMatch[1].length;
+            continue;
+        }
+        const wordMatch = /^[A-Za-z_][A-Za-z0-9_.]*/.exec(marker.slice(index));
+        if (wordMatch) {
+            const word = wordMatch[0];
+            if (word === 'and' || word === 'or' || word === 'in' || word === 'not') {
+                tokens.push({ type: word, value: word });
+            } else {
+                tokens.push({ type: 'var', value: word });
+            }
+            index += word.length;
+            continue;
+        }
+        throw new Error(`unexpected token in PEP 508 marker: ${marker.slice(index)}`);
+    }
+    return tokens;
+}
+
+function evaluateMarker(marker, env = TARGET_MARKER_ENVIRONMENT) {
+    const tokens = tokenizeMarker(marker);
+    let cursor = 0;
+
+    function peek(offset = 0) {
+        return tokens[cursor + offset];
+    }
+
+    function resolveOperand(token) {
+        if (!token) {
+            throw new Error(`unexpected end of PEP 508 marker: ${marker}`);
+        }
+        if (token.type === 'string') {
+            return { value: token.value, isVersion: false };
+        }
+        if (token.type === 'var') {
+            if (!Object.hasOwn(env, token.value)) {
+                throw new Error(`unsupported PEP 508 marker variable: ${token.value}`);
+            }
+            return {
+                value: env[token.value],
+                isVersion: VERSION_MARKER_VARIABLES.has(token.value),
+            };
+        }
+        throw new Error(`unexpected PEP 508 marker operand: ${token.value}`);
+    }
+
+    function compareOperands(lhs, op, rhs) {
+        if (op === 'in') {
+            return rhs.value.includes(lhs.value);
+        }
+        if (op === 'not in') {
+            return !rhs.value.includes(lhs.value);
+        }
+        if (op === '===') {
+            return lhs.value === rhs.value;
+        }
+        if (lhs.isVersion || rhs.isVersion) {
+            const cmp = compareVersions(lhs.value, rhs.value);
+            switch (op) {
+                case '==': return cmp === 0;
+                case '!=': return cmp !== 0;
+                case '<': return cmp < 0;
+                case '<=': return cmp <= 0;
+                case '>': return cmp > 0;
+                case '>=': return cmp >= 0;
+                case '~=': {
+                    const target = parseVersionTuple(rhs.value);
+                    const prefix = target.slice(0, Math.max(1, target.length - 1));
+                    const actual = parseVersionTuple(lhs.value);
+                    return cmp >= 0 && prefix.every((part, idx) => (actual[idx] ?? 0) === part);
+                }
+                default:
+                    throw new Error(`unsupported version marker operator: ${op}`);
+            }
+        }
+        switch (op) {
+            case '==': return lhs.value === rhs.value;
+            case '!=': return lhs.value !== rhs.value;
+            case '<': return compareCodePoints(lhs.value, rhs.value) < 0;
+            case '<=': return compareCodePoints(lhs.value, rhs.value) <= 0;
+            case '>': return compareCodePoints(lhs.value, rhs.value) > 0;
+            case '>=': return compareCodePoints(lhs.value, rhs.value) >= 0;
+            default:
+                throw new Error(`unsupported string marker operator: ${op}`);
+        }
+    }
+
+    function parseAtom() {
+        if (peek()?.type === '(') {
+            cursor += 1;
+            const value = parseOr();
+            if (peek()?.type !== ')') {
+                throw new Error(`unclosed parenthesis in PEP 508 marker: ${marker}`);
+            }
+            cursor += 1;
+            return value;
+        }
+        const lhs = resolveOperand(tokens[cursor]);
+        cursor += 1;
+        let op;
+        if (peek()?.type === 'not' && peek(1)?.type === 'in') {
+            op = 'not in';
+            cursor += 2;
+        } else if (peek()?.type === 'in' || peek()?.type === 'op') {
+            op = peek().value;
+            cursor += 1;
+        } else {
+            throw new Error(`expected operator in PEP 508 marker: ${marker}`);
+        }
+        const rhs = resolveOperand(tokens[cursor]);
+        cursor += 1;
+        return compareOperands(lhs, op, rhs);
+    }
+
+    function parseAnd() {
+        let value = parseAtom();
+        while (peek()?.type === 'and') {
+            cursor += 1;
+            const right = parseAtom();
+            value = value && right;
+        }
+        return value;
+    }
+
+    function parseOr() {
+        let value = parseAnd();
+        while (peek()?.type === 'or') {
+            cursor += 1;
+            const right = parseAnd();
+            value = value || right;
+        }
+        return value;
+    }
+
+    const result = parseOr();
+    if (cursor !== tokens.length) {
+        throw new Error(`trailing tokens in PEP 508 marker: ${marker}`);
+    }
+    return result;
+}
+
+function parseRequirement(raw) {
+    if (typeof raw !== 'string' || raw.trim().length === 0 || /[\u0000-\u001f\u007f]/.test(raw)) {
+        throw new Error(`invalid Requires-Dist entry: ${String(raw)}`);
+    }
+    const semi = raw.indexOf(';');
+    const specPart = (semi === -1 ? raw : raw.slice(0, semi)).trim();
+    const marker = semi === -1 ? '' : raw.slice(semi + 1).trim();
+    const match = /^([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)(?:\s|$|[\[(=<>!~@])/.exec(specPart);
+    if (!match) {
+        throw new Error(`unparseable Requires-Dist entry: ${raw}`);
+    }
+    return {
+        raw,
+        name: match[1],
+        normalizedName: canonicalName(match[1]),
+        marker,
+    };
+}
+
+export function deriveDependencyExclusions(wheels, wheelMetadataByName) {
+    const selectedNames = new Set(wheels.map((wheel) => wheel.normalized_name));
+    if (selectedNames.has('lmdb')) {
+        throw new Error('lmdb wheel is not allowed in the browser runtime');
+    }
+    const exclusions = [];
+    const seenOwners = new Set();
+    for (const owner of [...selectedNames].sort(compareCodePoints)) {
+        const metadata = wheelMetadataByName.get(owner);
+        if (!metadata || !Array.isArray(metadata.requiresDist)) {
+            throw new Error(`missing parsed wheel metadata for ${owner}`);
+        }
+        for (const raw of metadata.requiresDist) {
+            const requirement = parseRequirement(raw);
+            if (requirement.marker && !evaluateMarker(requirement.marker)) {
+                continue;
+            }
+            if (requirement.normalizedName === 'lmdb') {
+                if (!ALLOWED_LMDB_EXCLUSION_OWNERS.has(owner)) {
+                    throw new Error(`unexpected LMDB exclusion owner: ${owner}: ${raw}`);
+                }
+                if (seenOwners.has(owner)) {
+                    throw new Error(`duplicate LMDB exclusion owner: ${owner}: ${raw}`);
+                }
+                seenOwners.add(owner);
+                exclusions.push({ owner, requirement: raw });
+                continue;
+            }
+            if (!selectedNames.has(requirement.normalizedName)) {
+                throw new Error(`missing active dependency ${owner}: ${raw}`);
+            }
+        }
+    }
+    exclusions.sort((left, right) => (
+        compareCodePoints(left.owner, right.owner) || compareCodePoints(left.requirement, right.requirement)
+    ));
+    if (exclusions.length === 0) {
+        throw new Error('expected LMDB dependency exclusions for hio/keri');
+    }
+    return exclusions;
+}
 const ALLOWED_FAULTS = new Set([
     '',
     'before-backup',
@@ -262,8 +660,8 @@ async function copyTree(sourceRoot, targetRoot, expectedPaths, relativePrefix) {
 function parseArgs(argv) {
     const values = {
         '--out-dir': '',
-        '--source-manifest': process.env.FORTWEB_RUNTIME_SOURCE_MANIFEST ?? '',
-        '--source-manifest-sha256': process.env.FORTWEB_RUNTIME_SOURCE_MANIFEST_SHA256 ?? '',
+        '--source-manifest': process.env.FORTWEB_RUNTIME_SOURCE_MANIFEST ?? 'build/runtime-source/manifest.json',
+        '--source-manifest-sha256': process.env.FORTWEB_RUNTIME_SOURCE_MANIFEST_SHA256 ?? runtimeSource.manifest_sha256,
     };
     const seen = new Set();
     for (let index = 2; index < argv.length; index += 2) {
@@ -378,7 +776,7 @@ function sourceFileIndex(manifest) {
     return index;
 }
 
-function projectRuntimeClosure(manifest, manifestSha256) {
+async function projectRuntimeClosure(manifest, manifestSha256, manifestRoot) {
     if (manifest?.schema !== 1 || !/^[0-9a-f]{64}$/.test(manifestSha256)) {
         throw new Error('unsupported source manifest identity');
     }
@@ -447,6 +845,7 @@ function projectRuntimeClosure(manifest, manifestSha256) {
     }
 
     const wheels = [];
+    const wheelMetadataByName = new Map();
     for (const filename of manifest.install_order) {
         const sourceWheel = wheelByFilename.get(filename);
         const sourcePath = `wheelhouse/${filename}`;
@@ -459,6 +858,16 @@ function projectRuntimeClosure(manifest, manifestSha256) {
         ) {
             throw new Error(`source manifest wheel path does not match its selected row: ${sourcePath}`);
         }
+        const wheelFile = path.join(manifestRoot, ...sourcePath.split('/'));
+        const wheelBytes = await readStableRegularFile(wheelFile);
+        if (wheelBytes.length !== sourceWheel.bytes || sha256(wheelBytes) !== sourceWheel.sha256) {
+            throw new Error(`source wheel archive does not match manifest identity: ${sourcePath}`);
+        }
+        const metadata = parseWheelMetadata(wheelBytes, filename);
+        if (canonicalName(metadata.name) !== sourceWheel.normalized_name || metadata.version !== sourceWheel.version) {
+            throw new Error(`wheel metadata identity mismatch: ${filename}`);
+        }
+        wheelMetadataByName.set(sourceWheel.normalized_name, metadata);
         files.push({ path: targetPath, bytes: fileRow.bytes, sha256: fileRow.sha256 });
         inputCopies.push({ sourcePath, targetPath, bytes: fileRow.bytes, sha256: fileRow.sha256 });
         wheels.push({
@@ -481,7 +890,7 @@ function projectRuntimeClosure(manifest, manifestSha256) {
         files,
         wheels,
         install_order: [...manifest.install_order],
-        dependency_exclusions: DEPENDENCY_EXCLUSIONS.map((row) => ({ ...row })),
+        dependency_exclusions: deriveDependencyExclusions(wheels, wheelMetadataByName),
     };
     const closureBytes = Buffer.from(canonicalJson(closure));
     return { closure, closureBytes, closureSha256: sha256(closureBytes), inputCopies };
@@ -573,7 +982,8 @@ async function verifyOutput(staging, expectedPaths, closureSha256) {
 
 async function buildStagingTree(staging, sourceManifest, sourceManifestSha256) {
     const { manifest, manifestPath, manifestSha256 } = await loadRuntimeInputs(sourceManifest, sourceManifestSha256);
-    const projected = projectRuntimeClosure(manifest, manifestSha256);
+    const manifestRoot = path.dirname(manifestPath);
+    const projected = await projectRuntimeClosure(manifest, manifestSha256, manifestRoot);
 
     await mkdir(staging, { recursive: false });
     await runCommand(
@@ -604,7 +1014,6 @@ async function buildStagingTree(staging, sourceManifest, sourceManifestSha256) {
         'vendor/pyscript/2025.11.2',
     );
 
-    const manifestRoot = path.dirname(manifestPath);
     for (const row of projected.inputCopies) {
         const source = path.join(manifestRoot, ...row.sourcePath.split('/'));
         const target = path.join(staging, ...row.targetPath.split('/'));
@@ -703,7 +1112,20 @@ async function main() {
     );
 }
 
-main().catch((error) => {
-    process.stderr.write(`${error.message}\n`);
-    process.exitCode = 1;
-});
+function isDirectRun() {
+    if (!process.argv[1]) {
+        return false;
+    }
+    try {
+        return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]);
+    } catch {
+        return false;
+    }
+}
+
+if (isDirectRun()) {
+    main().catch((error) => {
+        process.stderr.write(`${error.message}\n`);
+        process.exitCode = 1;
+    });
+}

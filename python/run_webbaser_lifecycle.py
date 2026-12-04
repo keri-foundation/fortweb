@@ -392,6 +392,75 @@ async def _open_v2_habery(name, *, clear=False):
     return habbing, hby
 
 
+async def _signed_apply(name, fixture=None):
+    from keri import Vrsn_2_0, acdc
+    from keri.acdc import ipexing
+
+    _, hby = await _open_v2_habery(name, clear=fixture is None)
+    try:
+        if fixture is None:
+            sender = hby.makeHab(name="sender")
+            recipient = hby.makeHab(name="recipient")
+            notices = []
+            notifier = SimpleNamespace(add=lambda *, attrs: notices.append(attrs))
+            ipexing.loadHandlers(hby=hby, exc=hby.exc, notifier=notifier)
+            schema, _ = acdc.actSchemaDefault()
+            plan = [[[schema, "/", ["a/d"]]]]
+            xip, attachments = ipexing.apply(
+                hab=sender, recp=recipient.pre, message="Apply", modifiers=dict(dp=plan),
+            )
+            hby.psr.parse(ims=bytearray(xip.raw) + attachments, framed=False)
+            _require(notices == [dict(r="/xip/ipex/apply", d=xip.said, m="Apply")],
+                     "signed Apply did not notify the IPEX handler")
+            fixture = dict(said=xip.said, recipient=recipient.pre, plan=plan)
+        stored = hby.db.exns.get(keys=(fixture["said"],))
+        _require(stored is not None and stored.pvrsn == Vrsn_2_0,
+                 "accepted signed V2 Apply missing")
+        _require(stored.ked["ri"] == fixture["recipient"] and stored.ked["q"]["dp"] == fixture["plan"],
+                 "stored Apply differs from the accepted recipient or disclosure plan")
+        return {"fixtures": fixture}
+    finally:
+        await vaulting.close_habery(hby, clear=False)
+
+
+async def _legacy_upgrade(name, fixture=None):
+    keri = importlib.import_module("keri")
+    webdbing = importlib.import_module("keri.db.webdbing")
+
+    step = None if fixture is None else fixture.get("step")
+    _, hby = await _open_v2_habery(name, clear=step is None)
+    clear_on_close = step == "upgraded"
+    try:
+        if step is None:
+            hab = hby.makeHab(name="legacy")
+            aid = hab.pre
+            digest = hab.kever.serder.said
+            hby.db.version = "2.1.0-dev0"
+            result = {"aid": aid, "digest": digest, "version": "2.1.0-dev0", "step": "seeded"}
+        elif step in ("seeded", "upgraded"):
+            _require(hby.db.version == keri.__version__,
+                     f"expected upgraded DB version {keri.__version__!r}, got {hby.db.version!r}")
+            hab = hby.habByName("legacy")
+            _require(hab is not None, "legacy habitat missing after WebBaser migration")
+            _require(hab.pre == fixture["aid"], "legacy AID changed across WebBaser migration")
+            _require(hab.kever.serder.said == fixture["digest"], "legacy KEL digest changed across WebBaser migration")
+            next_step = "upgraded" if step == "seeded" else "reopened"
+            result = {"aid": hab.pre, "digest": hab.kever.serder.said, "version": hby.db.version, "step": next_step}
+        else:
+            raise ValueError(f"unknown legacy-upgrade step {step!r}")
+    finally:
+        await vaulting.close_habery(hby, clear=clear_on_close)
+
+    if not clear_on_close:
+        raw = await webdbing.WebDBer.open(name, [], storageOpener=_open_worker_storage)
+        try:
+            _require(raw.getVer() == result["version"],
+                     f"persisted DB version {raw.getVer()!r} != expected {result['version']!r}")
+        finally:
+            raw.close()
+    return {"fixtures": result}
+
+
 def _nested_identity(message, *, expected):
     keri = importlib.import_module("keri")
     parsing = importlib.import_module("keri.core.parsing")
@@ -710,6 +779,7 @@ def _check_witness_receipt_ingestion():
                 hab,
                 {"eid": witness},
                 RECEIPT_RESPONSE_RAW,
+                [witness],
             ),
             "valid mixed-version witness receipt was not ingested",
         )
@@ -723,6 +793,7 @@ def _check_witness_receipt_ingestion():
                 invalid_hab,
                 {"eid": witness},
                 invalid,
+                [witness],
             ),
             "invalid witness signature was accepted",
         )
@@ -845,6 +916,11 @@ async def _check_witness_receipt_aggregation():
             await onboarding._rotate_kf_account_to_witnesses(hab, rows, toad=3)
             for eid in witnesses:
                 check_state(recipients[eid], f"{encoding} witness {eid}")
+            alice = vaulting._get_identifier_record(hby, hab.pre)
+            selected = rows[0]
+            expected_oobi = f"{selected['witnessUrl']}/oobi/{hab.pre}/witness/{selected['eid']}"
+            _require(alice["oobi"] == expected_oobi, "Receipted browser AID did not advertise its witness OOBI")
+            _require(alice["lastEventDigest"] == event.said, "Witness OOBI used the wrong event state")
             await onboarding._introduce_account_to_watcher(hab, watcher_row, rows)
             check_state(watcher, f"{encoding} watcher")
             observed = watcher.db.obvs.get(keys=(hab.pre, watcher_hab.pre, hab.pre))
@@ -860,8 +936,6 @@ async def _check_witness_receipt_aggregation():
         onboarding._CONFIG["witness_registration_timeout_ms"] = 1000
         onboarding._CONFIG["cesr_timeout_ms"] = 1000
         transporting.response_bytes = response_bytes
-        onboarding._promote_non_witness_receipt = reject_fallback
-        onboarding._ingest_witness_receipt_fallback = reject_fallback
         signers = [
             signing.Signer(
                 raw=hashlib.sha256(f"receipt-witness-{i}".encode()).digest(),
@@ -911,7 +985,10 @@ async def _check_witness_receipt_aggregation():
                     return SimpleNamespace(status=200, raw=raw)
 
                 transporting.fetch_response = fetch
-                await onboarding._submit_witness_rotation_receipt(
+                # Valid receipts must take the parser path. Both verification paths must reject a bad signature.
+                onboarding._promote_non_witness_receipt = reject_fallback if valid else original_promote
+                onboarding._ingest_witness_receipt_fallback = reject_fallback if valid else original_fallback
+                await onboarding._submit_witness_receipt(
                     hab, {"eid": witnesses[index], "witnessUrl": "http://localhost:5632"}, "test", msg,
                 )
 
@@ -1056,6 +1133,7 @@ async def _create(names):
             "aggregate-close-partial-failure-retry",
             "mixed-version-witness-receipt-ingestion",
             "multi-witness-receipts-from-parser",
+            "receipted-browser-identifier-oobi",
             "nested-v2-exn-stored-from-parser",
         ],
     }
@@ -1103,6 +1181,10 @@ async def run_phase(raw_request):
             result = await _create(request["names"])
         elif phase == "recover":
             result = await _recover(request["fixtures"])
+        elif phase == "signed-apply":
+            result = await _signed_apply(request["name"], request.get("fixture"))
+        elif phase == "legacy-upgrade":
+            result = await _legacy_upgrade(request["name"], request.get("fixture"))
         elif phase == "verify-clear":
             result = await _verify_clear(request["fixtures"])
         else:
