@@ -593,6 +593,93 @@ test("@smoke WebBaser persists and clears WebBaser state across explicit PyWorke
     });
 });
 
+test("@smoke encrypted vaults isolate passcodes and retain identifiers after restart", async ({ page, context, baseURL }) => {
+    test.setTimeout(PHASE_TIMEOUT_MS);
+    await page.goto(new URL(PRODUCTION_HARNESS_PATH, baseURL).href);
+    const ready = () => page.waitForFunction(() => (
+        window as typeof window & { webbaserProductionHarnessReady?: boolean }
+    ).webbaserProductionHarnessReady === true);
+    const request = (method: string, params: Record<string, unknown>) => page.evaluate(
+        ({ method, params }) => (
+            window as typeof window & { webbaserProductionHarness: ProductionHarness }
+        ).webbaserProductionHarness.request(method, params), { method, params },
+    );
+    try {
+        await ready();
+        const passcode = "vault-test-passcode";
+        const vaults: Array<{ id: string; storageName: string }> = [];
+        for (const name of ["protected-one", "protected-two"]) {
+            const { vault } = await request("vaults.create", { name, passcode });
+            const record = vault as Record<string, unknown>;
+            vaults.push({ id: String(record.id), storageName: String(record.storageName) });
+        }
+        const [firstVault, secondVault] = vaults;
+        const createdIds = [];
+        for (const { id } of vaults) {
+            await request("vaults.open", { vaultId: id, passcode });
+            const { identifier } = await request("identifiers.create", { vaultId: id, alias: "personal" });
+            createdIds.push(identifier);
+            await request("vaults.close", { vaultId: id });
+        }
+        expect((createdIds[0] as Record<string, unknown>).aid)
+            .not.toEqual((createdIds[1] as Record<string, unknown>).aid);
+
+        await page.reload();
+        await ready();
+        const wrongPasscodeCode = await page.evaluate(async (id) => {
+            try {
+                await (
+                    window as typeof window & { webbaserProductionHarness: ProductionHarness }
+                ).webbaserProductionHarness.request("vaults.open", { vaultId: id, passcode: "incorrect" });
+                return null;
+            } catch (error) {
+                return error && typeof error === "object" && "code" in error ? String(error.code) : "";
+            }
+        }, firstVault.id);
+        expect(wrongPasscodeCode).toBe("AUTH_FAILED");
+
+        await request("vaults.open", { vaultId: firstVault.id, passcode });
+        const { identifiers } = await request("identifiers.list", { vaultId: firstVault.id });
+        expect(identifiers).toEqual([createdIds[0]]);
+        await request("vaults.close", { vaultId: firstVault.id });
+
+        const storage = await context.storageState({ indexedDB: true });
+        const entriesFor = (dbName: string) => storage.origins
+            .flatMap(origin => origin.indexedDB ?? [])
+            .find(db => db.name === dbName)
+            ?.stores.find(store => store.name === "entries")?.records ?? [];
+        const v2Entries = entriesFor("IDBMap/@fortweb/fortweb-vault-registry-v2");
+        const salts = vaults.map(({ id }) => {
+            const entry = v2Entries.find(record => record.key === id);
+            const record = JSON.parse(String(entry?.value));
+            expect(record).not.toHaveProperty("rootSalt");
+            expect(Buffer.from(record.passcodeKdf.saltB64, "base64")).toHaveLength(16);
+            return record.passcodeKdf.saltB64;
+        });
+        expect(salts[0]).not.toEqual(salts[1]);
+        expect(entriesFor("IDBMap/@fortweb/fortweb-vault-registry:vaults.")).toEqual([]);
+
+        const readWebDb = (dbName: string, key: string): string => {
+            const row = entriesFor(dbName).find(record => record.key === "__records__");
+            const records = JSON.parse(String(row?.value)) as Record<string, string>;
+            return Buffer.from(records[Buffer.from(key).toString("hex")], "hex").toString("utf8");
+        };
+        const aeids = [firstVault, secondVault].map(({ storageName }) => {
+            const dbName = `IDBMap/@fortweb/${storageName}:gbls.`;
+            const aeid = readWebDb(dbName, "aeid");
+            const encryptedSalt = readWebDb(dbName, "salt");
+            expect(aeid.length).toBeGreaterThan(0);
+            expect(encryptedSalt).toMatch(/^1AAH.{96}$/);
+            return aeid;
+        });
+        expect(aeids[0]).not.toEqual(aeids[1]);
+    } finally {
+        await page.evaluate(() => (
+            window as typeof window & { webbaserProductionHarness?: ProductionHarness }
+        ).webbaserProductionHarness?.destroy()).catch(() => {});
+    }
+});
+
 test("@smoke bundled wallet allows HTTPS service data and rejects cleartext and redirects", async ({ page, baseURL }) => {
     test.setTimeout(360_000);
     const serviceOrigin = "https://wallet-service.example.test";
