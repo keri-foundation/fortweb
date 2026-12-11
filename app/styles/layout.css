@@ -96,14 +96,9 @@
     background: var(--color-content);
 }
 
-.nav-overlay {
-    display: none;
-}
-
+.nav-overlay,
 .lk-sidebar-overlay {
     display: none;
-    visibility: hidden;
-    pointer-events: none;
 }
 
 .nav-rail {
@@ -256,14 +251,11 @@
         inset: var(--topbar-height) 0 0;
         border: 0;
         background: var(--color-overlay);
-        display: none;
         z-index: 18;
     }
 
     .lk-sidebar-overlay.is-open {
         display: block;
-        visibility: visible;
-        pointer-events: auto;
     }
 
     .lk-sidebar-shell {

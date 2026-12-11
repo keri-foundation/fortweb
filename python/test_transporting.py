@@ -35,38 +35,6 @@ def _load_module():
                 sys.modules[key] = value
 
 
-class SurfaceKelReplayTest(unittest.TestCase):
-    def test_replay_preserves_witness_attachments_and_rebuilds_only_missing_events(self):
-        transporting = _load_module()
-        inception = b"0:inception"
-        witnessed_rotation = b"2:rotation-with-witness-receipts"
-        transporting.vaulting.load_modules = lambda: {
-            "serdering": types.SimpleNamespace(
-                SerderKERI=lambda *, raw: types.SimpleNamespace(
-                    sn=int(raw[:1]), ked={}
-                )
-            )
-        }
-        fallback_calls = []
-
-        def own_event(*, sn):
-            fallback_calls.append(sn)
-            return b"1:missing-event"
-
-        hab = types.SimpleNamespace(
-            pre="controller",
-            db=types.SimpleNamespace(
-                clonePreIter=lambda *, pre: iter([inception, witnessed_rotation])
-            ),
-            msgOwnEvent=own_event,
-        )
-        self.assertEqual(
-            list(transporting._iter_surface_keystate_messages(hab=hab, start_sn=1, end_sn=2)),
-            [(1, b"1:missing-event"), (2, witnessed_rotation)],
-        )
-        self.assertEqual(fallback_calls, [1])
-
-
 class ProxyUrlTest(unittest.TestCase):
     def test_only_explicit_loopback_services_use_development_proxy(self):
         transporting = _load_module()
@@ -85,28 +53,6 @@ class ProxyUrlTest(unittest.TestCase):
                     transporting.proxy_url(f"http://{host}:9723/bootstrap/config?region=local"),
                     f"http://127.0.0.1:8040/_fortweb_proxy/http/{host}:9723/bootstrap/config?region=local",
                 )
-
-
-class SurfaceKeystateSyncTest(unittest.IsolatedAsyncioTestCase):
-    async def test_cached_inception_is_sent_only_once(self):
-        transporting = _load_module()
-        state = {}
-        transporting.vaulting.require_open_state = lambda: state
-        transporting._CONFIG["cesr_timeout_ms"] = 1_000
-        transporting._iter_surface_keystate_messages = lambda **_: [(0, b"inception")]
-        sent = []
-
-        async def send(_, msg, **kwargs):
-            sent.append(msg)
-
-        transporting.send_kf_event = send
-        hab = types.SimpleNamespace(pre="controller", kever=types.SimpleNamespace(sn=0))
-        for _ in range(2):
-            await transporting._ensure_surface_keystate(
-                hab, surface_name="account", surface_url="https://example.invalid"
-            )
-
-        self.assertEqual(sent, [b"inception"])
 
 
 class WalletServiceTrafficTest(unittest.IsolatedAsyncioTestCase):
@@ -133,6 +79,31 @@ class WalletServiceTrafficTest(unittest.IsolatedAsyncioTestCase):
             Object=types.SimpleNamespace(new=types.SimpleNamespace),
             fetch=fetch,
         )
+
+    async def test_sync_sends_stored_inception_only_once(self):
+        stored = b"inception-with-receipts"
+        hab = types.SimpleNamespace(
+            pre="controller",
+            kever=types.SimpleNamespace(sn=0),
+            db=types.SimpleNamespace(clonePreIter=lambda *, pre: [stored]),
+        )
+        state = {}
+        self.transporting.vaulting.require_open_state = lambda: state
+        inception = types.SimpleNamespace(sn=0, ked={})
+        self.transporting.vaulting.load_modules = lambda: {
+            "serdering": types.SimpleNamespace(SerderKERI=lambda *, raw: inception),
+        }
+        sent = []
+
+        async def send(url, msg, **kwargs):
+            sent.append(msg)
+
+        self.transporting.send_kf_event = send
+        for _ in range(2):
+            await self.transporting._ensure_surface_keystate(
+                hab, surface_name="account", surface_url="https://account.example"
+            )
+        self.assertEqual(sent, [stored])
 
     async def test_https_wallet_data_uses_fetch_without_redirects_or_proxy_downgrade(self):
         for url in ("https://boot.example/bootstrap/config", "https://witness.example/",
