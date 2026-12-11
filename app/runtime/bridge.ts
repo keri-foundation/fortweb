@@ -50,6 +50,7 @@ type RuntimeWorkerFactory = (
 const createPyWorker = PyWorker as unknown as RuntimeWorkerFactory;
 
 interface RuntimeBridgeOptions {
+    onCredentialReceived?(vaultId: string, aid: string): void;
     workerUrl: URL | string;
     configUrl: URL | string;
     runtimeOriginContract?: FortRuntimeOriginContractV1 | null;
@@ -166,7 +167,7 @@ function parseWorkerDiagnostic(rawPayload: unknown): WorkerDiagnostic | null {
     };
 }
 
-export function createRuntimeBridge({ workerUrl, configUrl, runtimeOriginContract = null }: RuntimeBridgeOptions): RuntimeBridge {
+export function createRuntimeBridge({ workerUrl, configUrl, runtimeOriginContract = null, onCredentialReceived }: RuntimeBridgeOptions): RuntimeBridge {
     let requestCounter = 0;
     let bootedWorker: PyWorkerHandle | null = null;
     let promisedWorker: PyWorkerHandle | null = null;
@@ -285,7 +286,12 @@ export function createRuntimeBridge({ workerUrl, configUrl, runtimeOriginContrac
     function attachWorkerHandlers(worker: PyWorkerHandle): void {
         if (typeof worker.addEventListener === "function") {
             worker.addEventListener("message", (event) => {
-                const diagnostic = parseWorkerDiagnostic(event?.data);
+                const message = event?.data as Partial<{ kind: string; vaultId: string; aid: string }> | undefined;
+                if (message?.kind === "fortweb.credential.received" && typeof message.vaultId === "string" && typeof message.aid === "string") {
+                    onCredentialReceived?.(message.vaultId, message.aid);
+                    return;
+                }
+                const diagnostic = parseWorkerDiagnostic(message);
                 if (!diagnostic) {
                     return;
                 }

@@ -12,6 +12,8 @@ from uuid import uuid4
 import js
 from pyodide.ffi import create_proxy
 
+import ipex_wallet
+import mailbox_transport
 import onboarding
 import runtime_packages
 import transporting
@@ -46,8 +48,20 @@ ALLOWED_METHODS = {
     "remotes.resolveOobi",
     "remotes.update",
     "settings.get",
+    "schemas.list",
+    "schemas.get",
+    "schemas.setIssuer",
+    "schemas.importJson",
+    "credentials.reviewIssuance",
+    "credentials.issue",
+    "ipex.listen",
+    "ipex.history",
+    "ipex.send",
+    "ipex.retry",
     "kf.bootstrap.get",
     "kf.onboarding.start",
+    "kf.account.mailbox.get",
+    "kf.account.mailbox.provision",
     "kf.account.witnesses.list",
     "kf.account.watchers.list",
     "kf.account.watchers.status",
@@ -111,6 +125,7 @@ def _load_modules():
             "routing": importlib.import_module("keri.core.routing"),
             "recording": importlib.import_module("keri.recording"),
             "serdering": importlib.import_module("keri.core.serdering"),
+            "scheming": importlib.import_module("keri.core.scheming"),
             "kering": importlib.import_module("keri.kering"),
             "coring": importlib.import_module("keri.core.coring"),
             "exchanging": importlib.import_module("keri.peer.exchanging"),
@@ -360,40 +375,251 @@ onboarding.configure_runtime(
 )
 
 
-async def _dispatch(method: str, params: dict):
-    if method.startswith("kf."):
-        return await onboarding.dispatch(method, params)
-    if method == "vaults.create":
-        locks = getattr(getattr(js, "navigator", None), "locks", None)
-        if locks is not None:
-            # Serialize alias checks across tabs when Web Locks are available;
-            # per-vault registry keys still prevent overwrites without a lock.
-            result = None
-            error = None
-            ran = False
+def _ipex_open_context(params):
+    vault_id = vaulting.require_text(params.get("vaultId"), field="Vault")
+    aid = vaulting.require_text(params.get("aid"), field="Local identifier")
+    state = vaulting.require_open_state(vault_id)
+    hby = state["hby"]
+    hab = hby.habByPre(aid)
+    if hab is None:
+        raise RuntimeFault("NOT_FOUND", "Identifier is not in the open vault.")
+    try:
+        ipex_wallet.attach(hby)
+    except ImportError as exc:
+        raise RuntimeFault("BAD_CONFIG", "This build needs the local V2 IPEX runtime.") from exc
+    return vault_id, aid, state, hby, hab
 
-            async def locked(_lock):
-                nonlocal result, error, ran
-                ran = True
+
+def _listen(vault_id, state, hby, hab, mailbox):
+    receiver = state.get("ipex_receiver")
+    if receiver is None:
+        async def accept(receiving_hab, _operator, _topic, raw):
+            if vaulting._STATE is not state:
+                return False
+            disposition = ipex_wallet.ingest(hby, receiving_hab, raw)
+            if disposition == "escrowed" and (grant := ipex_wallet.anchored_grant(raw)):
                 try:
-                    result = await vaulting.dispatch(method, params)
-                except Exception as exc:
-                    error = exc
+                    eid, url = _ipex_mailbox_route(receiving_hab, grant.pre)
+                    oobi = f"{url.rstrip('/')}/oobi/{grant.pre}/mailbox/{eid}"
+                    introduction = await onboarding._read_mailbox_introduction(oobi)
+                    onboarding._parse_mailbox_introduction(hby, introduction)
+                    ipex_wallet.process_escrows(hby)
+                    disposition = ipex_wallet.ingest(hby, receiving_hab, raw)
+                except RuntimeFault:
+                    # Escrow retains the signed Grant. A missing contact route must not block the inbox.
+                    pass
+            await hby.db.flush()
+            if disposition == "accepted":
+                notice = js.Object.new()
+                notice.kind = "fortweb.credential.received"
+                notice.vaultId, notice.aid = vault_id, receiving_hab.pre
+                js.self.postMessage(notice)
+            return disposition
+        receiver = state["ipex_receiver"] = mailbox_transport.MailboxReceiver(state, accept, _REQUEST_LOCK)
+    operator = mailbox["eid"]
+    receiver.start(hab, operator, mailbox["url"], topics=("/credential",))
+    state.setdefault("ipex_operators", {})[hab.pre] = operator
 
-            callback = create_proxy(locked)
+
+async def _ipex_dispatch(method, params):
+    vault_id, aid, state, hby, hab = _ipex_open_context(params)
+    from keri import kering
+
+    if method == "credentials.reviewIssuance":
+        return ipex_wallet.review_issuance(hab)
+    if method == "credentials.issue":
+        resume = params.get("resume")
+        if not resume:
+            schema = vaulting.require_text(params.get("schema"), field="Credential type")
+            issuer = vaulting.schema_issuer(hby.db, schema)
+            if issuer and issuer != aid:
+                raise RuntimeFault("VALIDATION", "Use the identifier configured to issue this credential type.")
+            if not issuer and params.get("enableIssuance") is not True:
+                raise RuntimeFault("VALIDATION", "Enable this identifier for credential issuance first.")
+        try:
+            if resume or params.get("authentication") in ("registry", "anchor"):
+                def check_issuer(selected_schema, new):
+                    configured = vaulting.schema_issuer(hby.db, selected_schema)
+                    if new and not configured and params.get("enableIssuance") is True:
+                        vaulting._set_schema_issuer(hby, selected_schema, aid)
+                    elif configured != aid:
+                        raise ValueError("Review the identifier configured to issue this credential type.")
+                result = await ipex_wallet.issue_anchored(
+                    hby, hab, params, collect_receipts=onboarding.collect_credential_receipts,
+                    storage_opener=_open_worker_storage, check_issuer=check_issuer,
+                )
+            else:
+                result = {"said": ipex_wallet.issue(hby, hab, params), "status": "issued"}
+        except (kering.KeriError, ValueError, TypeError) as exc:
+            raise RuntimeFault("VALIDATION", str(exc)) from exc
+        if not resume and not issuer and params.get("authentication", "signature") == "signature":
+            vaulting._set_schema_issuer(hby, schema, aid)
+        await hby.db.flush()
+        return result
+
+    mailbox = onboarding._mailbox_view(hby, onboarding._load_kf_state(hby), hab)
+    if method == "ipex.listen":
+        if mailbox.get("status") != "active":
+            raise RuntimeFault("BAD_CONFIG", "Provision and verify this identifier's mailbox first.")
+        _listen(vault_id, state, hby, hab, mailbox)
+    active = state.get("ipex_receiver")
+
+    if ipex_wallet.process_escrows(hby):
+        await hby.db.flush()
+
+    outbox = hby.db.env.open_db("ipxo.")
+    operator = state.get("ipex_operators", {}).get(aid)
+    messages = ipex_wallet.history(hby, hab, outbox=outbox)
+    return {
+        "messages": messages,
+        **ipex_wallet.inventory(hby, hab, messages),
+        "defaultSchemaDefinition": ipex_wallet.default_schema_definition(),
+        "defaultSchemaIssuer": vaulting.schema_issuer(hby.db, ipex_wallet.default_schema()),
+        "cursor": active.next_cursor(hab, operator, "/credential") if active and operator else None,
+        "pollError": str(active.errors.get((aid, operator), "")) if active and operator else "",
+        "mailbox": mailbox,
+        "defaultSchema": ipex_wallet.default_schema(),
+    }
+
+
+async def _ipex_send_or_retry(method, params):
+    async with _REQUEST_LOCK:
+        _, aid, state, hby, hab = _ipex_open_context(params)
+        outbox = hby.db.env.open_db("ipxo.")
+        if method == "ipex.send":
             try:
-                try:
-                    await locks.request(REGISTRY_NAME, callback)
-                except Exception as exc:
-                    if not ran and getattr(exc, "name", "") == "SecurityError":
-                        return await vaulting.dispatch(method, params)
-                    raise
-            finally:
-                callback.destroy()
-            if error is not None:
-                raise error
-            return result
-    return await vaulting.dispatch(method, params)
+                event, message = ipex_wallet.compose(hby, hab, params.get("action"), params)
+                recipient = event.ked["ri"]
+                operator, url = _ipex_mailbox_route(hab, recipient)
+                wire = mailbox_transport.intro_stream(hab) + mailbox_transport.forward_stream(hab, recipient, message)
+                if not ipex_wallet.record_local(hby, event, message):
+                    raise ValueError("KERIpy did not accept the signed exchange.")
+            except (ValueError, TypeError) as exc:
+                raise RuntimeFault("VALIDATION", str(exc)) from exc
+            said = event.said
+            row = {
+                "aid": aid,
+                "recipient": recipient,
+                "message": base64.b64encode(message).decode("ascii"),
+                "delivery": "pending",
+            }
+            if params["action"] == "grant" and ipex_wallet.anchored_grant(message):
+                row["anchored"] = True
+        else:
+            said = vaulting.require_text(params.get("said"), field="Exchange SAID")
+            saved = hby.db.getVal(outbox, said.encode())
+            row = json.loads(saved) if saved else None
+            if not row or row["aid"] != aid:
+                raise RuntimeFault("NOT_FOUND", "No saved outgoing exchange for this identifier.")
+            operator, url = _ipex_mailbox_route(hab, row["recipient"])
+            if "message" in row:
+                message = base64.b64decode(row["message"], validate=True)
+                wire = mailbox_transport.intro_stream(hab) + mailbox_transport.forward_stream(
+                    hab, row["recipient"], message,
+                )
+            else:
+                wire = base64.b64decode(row["wire"], validate=True)
+            row["delivery"] = "pending"
+            row.pop("error", None)
+
+        hby.db.setVal(outbox, said.encode(), json.dumps(row).encode())
+        await hby.db.flush()
+        own_intro = None
+        if row.get("anchored"):
+            sender_operator, sender_url = _ipex_mailbox_route(hab, aid)
+            if sender_operator != operator:
+                own_intro = (sender_url, sender_operator, mailbox_transport.intro_stream(hab))
+
+    send_error = None
+    try:
+        if own_intro:
+            await mailbox_transport.put_stream(*own_intro)
+        await mailbox_transport.put_stream(url, operator, wire)
+    except Exception as exc:
+        send_error = exc
+
+    async with _REQUEST_LOCK:
+        if vaulting._STATE is state and getattr(hby.db, "opened", True):
+            row["delivery"] = "failed" if send_error is not None else "sent"
+            if send_error is not None:
+                row["error"] = str(send_error)
+            else:
+                row.pop("error", None)
+            hby.db.setVal(outbox, said.encode(), json.dumps(row).encode())
+            await hby.db.flush()
+
+    if send_error is not None:
+        return {"said": said, "delivery": "failed", "error": str(send_error)}
+    return {"said": said, "delivery": "sent"}
+
+
+def _ipex_mailbox_route(hab, recipient):
+    # Only use an authorized recipient mailbox, not a witness fallback.
+    roles = hab.fetchRoleUrls(cid=recipient, role="mailbox", enabled=False, allowed=True)
+    for operator, schemes in roles.get("mailbox", {}).items():
+        url = schemes.get("https") or schemes.get("http")
+        if url:
+            return operator, url
+    raise RuntimeFault("BAD_CONFIG", "Resolve the recipient's published mailbox OOBI first.")
+
+
+async def _create_vault_with_lock(locks, params):
+    # Serialize alias checks across tabs when Web Locks are available;
+    # per-vault registry keys still prevent overwrites without a lock.
+    result = None
+    error = None
+    ran = False
+
+    async def locked(_lock):
+        nonlocal result, error, ran
+        ran = True
+        try:
+            result = await vaulting.dispatch("vaults.create", params)
+        except Exception as exc:
+            error = exc
+
+    callback = create_proxy(locked)
+    try:
+        try:
+            await locks.request(REGISTRY_NAME, callback)
+        except Exception as exc:
+            if not ran and getattr(exc, "name", "") == "SecurityError":
+                return await vaulting.dispatch("vaults.create", params)
+            raise
+    finally:
+        callback.destroy()
+    if error is not None:
+        raise error
+    return result
+
+
+async def _dispatch(method: str, params: dict):
+    if method in ("credentials.issue", "credentials.reviewIssuance") or method.startswith("ipex."):
+        return await _ipex_dispatch(method, params)
+    previous = vaulting._STATE
+    try:
+        if method == "vaults.create":
+            locks = getattr(getattr(js, "navigator", None), "locks", None)
+            if locks is not None:
+                return await _create_vault_with_lock(locks, params)
+        dispatch = onboarding.dispatch if method.startswith("kf.") else vaulting.dispatch
+        return await dispatch(method, params)
+    finally:
+        # Contact and identifier edits reopen the vault and close its previous receiver.
+        state = vaulting._STATE
+        if state is not None and (state is not previous or method == "kf.account.mailbox.provision"):
+            _listen_to_active_mailboxes(state)
+
+
+def _listen_to_active_mailboxes(state):
+    hby = state["hby"]
+    record = onboarding._load_kf_state(hby)
+    for aid in record.mailboxes:
+        hab = hby.habByPre(aid)
+        mailbox = onboarding._mailbox_view(hby, record, hab) if hab else {}
+        if mailbox.get("status") == "active":
+            ipex_wallet.attach(hby)
+            _listen(state["vault"]["id"], state, hby, hab, mailbox)
 
 
 def _error_payload(message_id: str, code: str, message: str):
@@ -454,8 +680,11 @@ async def handle_request(raw_message):
 
     try:
         await _ensure_runtime_ready()
-        async with _REQUEST_LOCK:
-            result = await _dispatch(method, params)
+        if method in ("ipex.send", "ipex.retry"):
+            result = await _ipex_send_or_retry(method, params)
+        else:
+            async with _REQUEST_LOCK:
+                result = await _dispatch(method, params)
         return json.dumps(
             {
                 "id": message_id,

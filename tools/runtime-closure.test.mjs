@@ -4,11 +4,13 @@ import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import runtimeSource from '../ci/ipex-runtime-source.json' with { type: 'json' };
+import { deriveDependencyExclusions, parseWheelMetadata } from './build-runtime.mjs';
 
 const PROJECT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const RUNTIME = path.resolve(process.env.FORTWEB_RUNTIME_DIR ?? path.join(PROJECT_DIR, 'dist/runtime'));
 const CLOSURE_SHA256 = sha256(readFileSync(path.join(RUNTIME, 'runtime-closure.json')));
-const SOURCE_MANIFEST_SHA256 = process.env.FORTWEB_RUNTIME_SOURCE_MANIFEST_SHA256 ?? '';
+const SOURCE_MANIFEST_SHA256 = process.env.FORTWEB_RUNTIME_SOURCE_MANIFEST_SHA256 ?? runtimeSource.manifest_sha256;
 assert.match(SOURCE_MANIFEST_SHA256, /^[0-9a-f]{64}$/);
 
 function sha256(bytes) {
@@ -100,10 +102,16 @@ describe('complete runtime closure', () => {
         assert.equal(closure.files.length, 39);
         assert.equal(closure.wheels.length, 34);
         assert.equal(closure.install_order.length, 34);
-        assert.deepEqual(closure.dependency_exclusions, [
-            { owner: 'hio', requirement: 'lmdb>=1.7.5' },
-            { owner: 'keri', requirement: 'lmdb==2.1.1' },
-        ]);
+        assert.equal(closure.wheels.some((row) => row.normalized_name === 'lmdb'), false);
+        const expectedExclusions = ['hio', 'keri'].map((owner) => {
+            const wheel = closure.wheels.find((row) => row.normalized_name === owner);
+            assert.ok(wheel, `missing ${owner} wheel`);
+            const meta = parseWheelMetadata(readFileSync(path.join(RUNTIME, 'wheels', wheel.filename)), wheel.filename);
+            const lmdbReqs = meta.requiresDist.filter((req) => /^lmdb(?:\s|$|[(=<>!~;])/i.test(req));
+            assert.equal(lmdbReqs.length, 1, `expected one lmdb Requires-Dist for ${owner}`);
+            return { owner, requirement: lmdbReqs[0] };
+        });
+        assert.deepEqual(closure.dependency_exclusions, expectedExclusions);
         assert.deepEqual(closure.wheels.map((row) => row.filename), closure.install_order);
         assert.deepEqual(
             closure.files.map((row) => row.path),
@@ -188,4 +196,43 @@ test('JavaScript scanner exposes every forbidden literal reference to the resolv
         assert.equal(references.length, 1);
         assert.throws(() => resolveLocalReference(references[0], source));
     }
+});
+
+test('structural LMDB exclusion derivation enforces hio/keri-only lmdb exclusions and fails closed', () => {
+    const baseWheels = [
+        { normalized_name: 'attrs', version: '26.1.0' },
+        { normalized_name: 'hio', version: '0.9.0' },
+        { normalized_name: 'keri', version: '2.9.0' },
+    ];
+    const validMetadata = new Map([
+        ['attrs', { name: 'attrs', version: '26.1.0', requiresDist: [] }],
+        ['hio', { name: 'hio', version: '0.9.0', requiresDist: ['lmdb>=2.4.0'] }],
+        ['keri', { name: 'keri', version: '2.9.0', requiresDist: ['hio>=0.9.0', 'lmdb==2.4.1', 'pytest; extra == "test"'] }],
+    ]);
+    assert.deepEqual(
+        deriveDependencyExclusions(baseWheels, validMetadata),
+        [
+            { owner: 'hio', requirement: 'lmdb>=2.4.0' },
+            { owner: 'keri', requirement: 'lmdb==2.4.1' },
+        ],
+    );
+
+    const unauthorizedOwner = new Map(validMetadata);
+    unauthorizedOwner.set('attrs', { name: 'attrs', version: '26.1.0', requiresDist: ['lmdb>=1.0'] });
+    assert.throws(
+        () => deriveDependencyExclusions(baseWheels, unauthorizedOwner),
+        /unexpected LMDB exclusion owner: attrs/,
+    );
+
+    const missingNonLmdb = new Map(validMetadata);
+    missingNonLmdb.set('keri', { name: 'keri', version: '2.9.0', requiresDist: ['lmdb==2.4.1', 'msgpack==1.2.2'] });
+    assert.throws(
+        () => deriveDependencyExclusions(baseWheels, missingNonLmdb),
+        /missing active dependency keri: msgpack==1.2.2/,
+    );
+
+    assert.throws(
+        () => deriveDependencyExclusions([...baseWheels, { normalized_name: 'lmdb', version: '2.4.1' }], validMetadata),
+        /lmdb wheel is not allowed/,
+    );
 });

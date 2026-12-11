@@ -8,13 +8,17 @@ type RouteName =
     | "remotes"
     | "remote-detail"
     | "settings"
+    | "credentials"
     | "kf-home"
     | "kf-identifiers"
     | "kf-witnesses"
     | "kf-watchers"
     | "not-found";
 
+export type CredentialSection = "issued" | "received" | "activity" | "schema";
+
 interface RouteParams {
+    section?: CredentialSection;
     vaultId?: string;
     aid?: string;
 }
@@ -116,6 +120,14 @@ export function parseRoute(hash = window.location.hash): Route {
             requiresUnlock: true,
         },
         {
+            name: "credentials",
+            regex: /^\/vaults\/([^/]+)\/credentials(?:\/(received|activity|schema))?$/,
+            shellMode: "vault",
+            navMode: "core",
+            requiresVault: true,
+            requiresUnlock: true,
+        },
+        {
             name: "settings",
             regex: /^\/vaults\/([^/]+)\/settings$/,
             shellMode: "vault",
@@ -171,7 +183,9 @@ export function parseRoute(hash = window.location.hash): Route {
             }
             params.vaultId = vaultId;
         }
-        if (match[2]) {
+        if (pattern.name === "credentials") {
+            params.section = (match[2] || "issued") as CredentialSection;
+        } else if (match[2]) {
             const aid = safeDecode(match[2]);
             if (aid == null) {
                 return notFoundRoute(path);
@@ -215,6 +229,10 @@ export function remotesHref(vaultId: string): string {
 
 export function remoteDetailHref(vaultId: string, aid: string): string {
     return `#/vaults/${encodeURIComponent(vaultId)}/remotes/${encodeURIComponent(aid)}`;
+}
+
+export function credentialsHref(vaultId: string, section: CredentialSection = "issued"): string {
+    return `#/vaults/${encodeURIComponent(vaultId)}/credentials${section === "issued" ? "" : "/" + section}`;
 }
 
 export function settingsHref(vaultId: string): string {

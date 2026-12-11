@@ -271,22 +271,39 @@ class FortWebRequestHandler(http.server.SimpleHTTPRequestHandler):
 
         try:
             with urlopen(request, timeout=30) as response:
-                self._send_proxy_response(response.status, response.headers, response.read())
+                self._send_proxy_response(response.status, response.headers, response)
         except HTTPError as exc:
-            self._send_proxy_response(exc.code, exc.headers, exc.read())
+            self._send_proxy_response(exc.code, exc.headers, exc)
         except URLError as exc:
             self._send_proxy_error(502, f"Local proxy request failed for {target_url}: {exc.reason}\n")
 
-    def _send_proxy_response(self, status: int, headers, payload: bytes) -> None:
+    def _send_proxy_response(self, status: int, headers, response) -> None:
+        is_sse = status == 200 and headers.get_content_type() == "text/event-stream"
+        payload = None if is_sse else response.read()
         self.send_response(status)
         for key, value in headers.items():
             if key.lower() in HOP_BY_HOP_HEADERS | {"content-length"}:
                 continue
             self.send_header(key, value)
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        if payload:
-            self.wfile.write(payload)
+        if is_sse:
+            # urllib has already removed any upstream chunk framing. Delimit
+            # the downstream stream by closing the connection, not by length.
+            self.close_connection = True
+            self.send_header("Connection", "close")
+            try:
+                self.end_headers()
+                while chunk := response.read1(64 * 1024):
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            except (ConnectionError, TimeoutError):
+                # The subscriber left or the upstream went idle; headers have
+                # already been sent, so leave reconnection to the client.
+                pass
+        else:
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            if payload:
+                self.wfile.write(payload)
 
     def _send_proxy_error(self, status: int, message: str) -> None:
         payload = message.encode("utf-8")

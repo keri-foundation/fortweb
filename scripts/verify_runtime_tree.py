@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -37,10 +38,9 @@ CORE_FILES = [
     "python_stdlib.zip",
     "pyodide-lock.json",
 ]
-DEPENDENCY_EXCLUSIONS = [
-    {"owner": "hio", "requirement": "lmdb>=1.7.5"},
-    {"owner": "keri", "requirement": "lmdb==2.1.1"},
-]
+ALLOWED_LMDB_EXCLUSION_OWNERS = frozenset({"hio", "keri"})
+FORBIDDEN_BROWSER_IMPORTS = frozenset({"lmdb", "falcon", "keri.app.httping"})
+FORBIDDEN_BROWSER_IMPORT_PREFIXES = ("hio.core.http",)
 FORBIDDEN_ACTIVE_TOKENS = (
     "0.29.3",
     "cp313-cp313",
@@ -61,6 +61,8 @@ EXPECTED_CONFIG_FILES = {
     "./app/runtime/vaulting.py": "./vaulting.py",
     "./app/runtime/transporting.py": "./transporting.py",
     "./app/runtime/onboarding.py": "./onboarding.py",
+    "./app/runtime/mailbox_transport.py": "./mailbox_transport.py",
+    "./app/runtime/ipex_wallet.py": "./ipex_wallet.py",
 }
 
 
@@ -222,7 +224,7 @@ def file_index(manifest: dict) -> dict[str, dict]:
     return result
 
 
-def project_closure(manifest: dict, manifest_sha256: str) -> tuple[dict, list[tuple[str, str]]]:
+def project_closure(manifest: dict, manifest_sha256: str, source_root: Path) -> tuple[dict, list[tuple[str, str]]]:
     runtime = manifest.get("runtime")
     if not isinstance(runtime, dict) or any(runtime.get(key) != value for key, value in EXPECTED_RUNTIME.items()):
         raise RuntimeError("source runtime identity mismatch")
@@ -280,6 +282,7 @@ def project_closure(manifest: dict, manifest_sha256: str) -> tuple[dict, list[tu
             "sha256": wheel["sha256"],
             "bytes": wheel["bytes"],
         })
+    _, exclusions = derive_wheel_dependencies(source_root / "wheelhouse", projected_wheels)
     return {
         "schema": 1,
         "source_manifest_sha256": manifest_sha256,
@@ -287,7 +290,7 @@ def project_closure(manifest: dict, manifest_sha256: str) -> tuple[dict, list[tu
         "files": files,
         "wheels": projected_wheels,
         "install_order": install_order,
-        "dependency_exclusions": DEPENDENCY_EXCLUSIONS,
+        "dependency_exclusions": exclusions,
     }, copies
 
 
@@ -343,18 +346,7 @@ def parse_wheel_metadata(path: Path) -> tuple[str, str, list[str]]:
     return message["Name"], message["Version"], message.get_all("Requires-Dist", [])
 
 
-def dependency_report(root: Path, closure: dict) -> tuple[list[dict], list[dict]]:
-    selected = {
-        row["normalized_name"]: {"name": row["name"], "version": row["version"], "filename": row["filename"]}
-        for row in closure["wheels"]
-    }
-    requirements = {}
-    for normalized, row in selected.items():
-        name, version, requires = parse_wheel_metadata(root / "wheels" / row["filename"])
-        if str(canonicalize_name(name)) != normalized or version != row["version"]:
-            raise RuntimeError(f"wheel metadata identity mismatch: {row['filename']}")
-        requirements[normalized] = requires
-
+def _target_marker_environment() -> dict[str, str]:
     environment = default_environment()
     environment.update({
         "python_version": "3.14",
@@ -367,6 +359,53 @@ def dependency_report(root: Path, closure: dict) -> tuple[list[dict], list[dict]
         "platform_system": "Emscripten",
         "extra": "",
     })
+    return environment
+
+
+def validate_dependency_exclusions(exclusions: object, selected: dict[str, dict]) -> list[dict[str, str]]:
+    if "lmdb" in selected:
+        raise RuntimeError("lmdb wheel is not allowed in the browser runtime")
+    if not isinstance(exclusions, list) or not exclusions:
+        raise RuntimeError(f"dependency exclusion mismatch: {exclusions}")
+    validated: list[dict[str, str]] = []
+    owners: list[str] = []
+    for item in exclusions:
+        if not isinstance(item, dict) or set(item) != {"owner", "requirement"}:
+            raise RuntimeError(f"invalid dependency exclusion entry: {item}")
+        owner = item["owner"]
+        raw = item["requirement"]
+        if not isinstance(owner, str) or owner not in ALLOWED_LMDB_EXCLUSION_OWNERS or owner not in selected:
+            raise RuntimeError(f"unexpected LMDB exclusion owner: {owner}: {raw}")
+        if not isinstance(raw, str) or not raw or raw != raw.strip():
+            raise RuntimeError(f"invalid dependency exclusion requirement: {raw}")
+        try:
+            requirement = Requirement(raw)
+        except Exception as exc:
+            raise RuntimeError(f"unparseable dependency exclusion requirement: {raw}") from exc
+        if str(canonicalize_name(requirement.name)) != "lmdb":
+            raise RuntimeError(f"non-lmdb dependency exclusion is not allowed: {owner}: {raw}")
+        owners.append(owner)
+        validated.append({"owner": owner, "requirement": raw})
+    if len(set(owners)) != len(owners) or owners != sorted(owners):
+        raise RuntimeError(f"dependency exclusions must have unique sorted owners: {exclusions}")
+    return validated
+
+
+def derive_wheel_dependencies(wheels_dir: Path, wheels: list[dict]) -> tuple[list[dict], list[dict]]:
+    selected = {
+        row["normalized_name"]: {"name": row["name"], "version": row["version"], "filename": row["filename"]}
+        for row in wheels
+    }
+    if "lmdb" in selected:
+        raise RuntimeError("lmdb wheel is not allowed in the browser runtime")
+    requirements = {}
+    for normalized, row in selected.items():
+        name, version, requires = parse_wheel_metadata(wheels_dir / row["filename"])
+        if str(canonicalize_name(name)) != normalized or version != row["version"]:
+            raise RuntimeError(f"wheel metadata identity mismatch: {row['filename']}")
+        requirements[normalized] = requires
+
+    environment = _target_marker_environment()
     edges = []
     exclusions = []
     for owner in sorted(selected):
@@ -376,6 +415,8 @@ def dependency_report(root: Path, closure: dict) -> tuple[list[dict], list[dict]
                 continue
             dependency = str(canonicalize_name(requirement.name))
             if dependency == "lmdb":
+                if owner not in ALLOWED_LMDB_EXCLUSION_OWNERS:
+                    raise RuntimeError(f"unexpected LMDB exclusion owner: {owner}: {raw}")
                 exclusions.append({"owner": owner, "requirement": raw})
                 continue
             if dependency not in selected:
@@ -384,11 +425,53 @@ def dependency_report(root: Path, closure: dict) -> tuple[list[dict], list[dict]
             if requirement.specifier and version not in requirement.specifier:
                 raise RuntimeError(f"active dependency version mismatch {owner}: {raw}")
             edges.append({"owner": owner, "requirement": raw, "selected": dependency})
-    if exclusions != DEPENDENCY_EXCLUSIONS:
+    exclusions.sort(key=lambda item: (item["owner"], item["requirement"]))
+    validate_dependency_exclusions(exclusions, selected)
+    return edges, exclusions
+
+
+def dependency_report(root: Path, closure: dict) -> tuple[list[dict], list[dict]]:
+    selected = {
+        row["normalized_name"]: {"name": row["name"], "version": row["version"], "filename": row["filename"]}
+        for row in closure["wheels"]
+    }
+    declared = validate_dependency_exclusions(closure.get("dependency_exclusions"), selected)
+    edges, exclusions = derive_wheel_dependencies(root / "wheels", closure["wheels"])
+    if exclusions != declared:
         raise RuntimeError(f"dependency exclusion mismatch: {exclusions}")
     if len(edges) != 43:
         raise RuntimeError(f"expected 43 active dependency edges, found {len(edges)}")
     return edges, exclusions
+
+
+def _is_forbidden_browser_module(name: str) -> bool:
+    if name in FORBIDDEN_BROWSER_IMPORTS:
+        return True
+    if any(name == prefix or name.startswith(f"{prefix}.") for prefix in FORBIDDEN_BROWSER_IMPORT_PREFIXES):
+        return True
+    return any(name.startswith(f"{forbidden}.") for forbidden in FORBIDDEN_BROWSER_IMPORTS)
+
+
+def verify_no_forbidden_browser_modules(root: Path, row_by_path: dict[str, dict]) -> None:
+    for relative in row_by_path:
+        filename = PurePosixPath(relative).name.lower()
+        if relative.startswith("wheels/") and (filename.startswith("lmdb-") or filename.startswith("lmdb.")):
+            raise RuntimeError(f"forbidden lmdb artifact in runtime tree: {relative}")
+        if relative.startswith("app/") and relative.endswith(".py"):
+            source = read_regular(root.joinpath(*PurePosixPath(relative).parts), root).decode("utf-8")
+            tree = ast.parse(source, filename=relative)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if _is_forbidden_browser_module(alias.name):
+                            raise RuntimeError(f"forbidden browser import {alias.name} in {relative}")
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    if _is_forbidden_browser_module(node.module):
+                        raise RuntimeError(f"forbidden browser import {node.module} in {relative}")
+                    for alias in node.names:
+                        qualified = f"{node.module}.{alias.name}"
+                        if _is_forbidden_browser_module(qualified):
+                            raise RuntimeError(f"forbidden browser import {qualified} in {relative}")
 
 
 def validate_runtime_root(root: Path) -> Path:
@@ -451,7 +534,7 @@ def verify_runtime(root: Path, source_manifest_path: Path, manifest_sha256: str 
     root = validate_runtime_root(root)
     root_info = root.stat()
     manifest, manifest_path = source_manifest(source_manifest_path, manifest_sha256)
-    closure, copies = project_closure(manifest, manifest_sha256)
+    closure, copies = project_closure(manifest, manifest_sha256, manifest_path.parent)
     closure_bytes = canonical_json(closure)
     actual_closure = read_regular(root / "runtime-closure.json", root)
     if actual_closure != closure_bytes:
@@ -514,6 +597,7 @@ def verify_runtime(root: Path, source_manifest_path: Path, manifest_sha256: str 
     if any(relative.endswith(".zip") and relative != "vendor/pyodide/314.0.5/python_stdlib.zip" for relative in row_by_path):
         raise RuntimeError("unexpected ZIP output in Runtime runtime")
 
+    verify_no_forbidden_browser_modules(root, row_by_path)
     edges, exclusions = dependency_report(root, closure)
     return {
         "root": str(root),
@@ -544,9 +628,8 @@ def main() -> int:
     parser.add_argument("--runtime-dir", required=True, type=Path)
     parser.add_argument(
         "--source-manifest",
-        required=not bool(os.environ.get("FORTWEB_RUNTIME_SOURCE_MANIFEST")),
         type=Path,
-        default=os.environ.get("FORTWEB_RUNTIME_SOURCE_MANIFEST"),
+        default=os.environ.get("FORTWEB_RUNTIME_SOURCE_MANIFEST", REPO / "build/runtime-source/manifest.json"),
     )
     parser.add_argument("--inventory-output", type=Path)
     parser.add_argument("--digest-output", type=Path)
@@ -554,7 +637,10 @@ def main() -> int:
     parser.add_argument("--compare-inventory", type=Path)
     parser.add_argument("--run-id", default="")
     parser.add_argument("--source-identity-sha256", default="")
-    parser.add_argument("--source-manifest-sha256", default=os.environ.get("FORTWEB_RUNTIME_SOURCE_MANIFEST_SHA256", ""))
+    profile = json.loads((REPO / "ci/ipex-runtime-source.json").read_bytes())
+    parser.add_argument("--source-manifest-sha256", default=os.environ.get(
+        "FORTWEB_RUNTIME_SOURCE_MANIFEST_SHA256", profile["manifest_sha256"],
+    ))
     args = parser.parse_args()
 
     verified = verify_runtime(args.runtime_dir, args.source_manifest, args.source_manifest_sha256)

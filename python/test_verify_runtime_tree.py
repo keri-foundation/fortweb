@@ -7,6 +7,7 @@ import json
 import shutil
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -81,6 +82,105 @@ class RuntimeRuntimeVerifierTest(unittest.TestCase):
             with self.subTest(value=value):
                 with self.assertRaises(RuntimeError):
                     verifier.safe_relative(value, "test path")
+
+    @staticmethod
+    def _write_fake_wheel(directory: Path, name: str, version: str, requires: list[str]) -> dict:
+        filename = f"{name.replace('-', '_')}-{version}-py3-none-any.whl"
+        metadata_lines = [
+            "Metadata-Version: 2.1",
+            f"Name: {name}",
+            f"Version: {version}",
+            *(f"Requires-Dist: {req}" for req in requires),
+            "",
+        ]
+        with zipfile.ZipFile(directory / filename, "w") as archive:
+            archive.writestr(f"{name.replace('-', '_')}-{version}.dist-info/METADATA", "\n".join(metadata_lines))
+        return {
+            "filename": filename,
+            "name": name,
+            "normalized_name": name.lower().replace("_", "-"),
+            "version": version,
+        }
+
+    def test_structural_lmdb_exclusions_derive_and_reject_drift_or_non_lmdb(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            wheels_dir = Path(temporary) / "wheels"
+            wheels_dir.mkdir()
+            wheels = [
+                self._write_fake_wheel(wheels_dir, "attrs", "26.1.0", []),
+                self._write_fake_wheel(wheels_dir, "hio", "0.9.1", ["lmdb>=2.5.0"]),
+                self._write_fake_wheel(wheels_dir, "keri", "2.9.0", ["hio>=0.9.0", "lmdb==2.5.1"]),
+            ]
+            edges, exclusions = verifier.derive_wheel_dependencies(wheels_dir, wheels)
+            self.assertEqual(len(edges), 1)
+            self.assertEqual(
+                exclusions,
+                [
+                    {"owner": "hio", "requirement": "lmdb>=2.5.0"},
+                    {"owner": "keri", "requirement": "lmdb==2.5.1"},
+                ],
+            )
+
+            with self.assertRaisesRegex(RuntimeError, "non-lmdb dependency exclusion"):
+                verifier.validate_dependency_exclusions(
+                    [{"owner": "hio", "requirement": "msgpack==1.2.2"}],
+                    {row["normalized_name"]: row for row in wheels},
+                )
+
+            with self.assertRaisesRegex(RuntimeError, "unexpected LMDB exclusion owner"):
+                verifier.validate_dependency_exclusions(
+                    [{"owner": "attrs", "requirement": "lmdb==2.5.1"}],
+                    {row["normalized_name"]: row for row in wheels},
+                )
+
+            # Tamper wheelhouse so attrs declares an lmdb requirement -> rejected.
+            bad_wheels = [
+                self._write_fake_wheel(wheels_dir, "attrs", "26.1.0", ["lmdb>=1.0"]),
+                wheels[1],
+                wheels[2],
+            ]
+            with self.assertRaisesRegex(RuntimeError, "unexpected LMDB exclusion owner: attrs"):
+                verifier.derive_wheel_dependencies(wheels_dir, bad_wheels)
+
+            # Tamper wheelhouse so keri misses a non-lmdb dependency -> rejected.
+            missing_dep_wheels = [
+                self._write_fake_wheel(wheels_dir, "attrs", "26.1.0", []),
+                wheels[1],
+                self._write_fake_wheel(wheels_dir, "keri", "2.9.0", ["hio>=0.9.0", "lmdb==2.5.1", "msgpack==1.2.2"]),
+            ]
+            with self.assertRaisesRegex(RuntimeError, "missing active dependency keri: msgpack==1.2.2"):
+                verifier.derive_wheel_dependencies(wheels_dir, missing_dep_wheels)
+
+            # Mismatch between wheel Requires-Dist and closure dependency_exclusions -> rejected.
+            closure = {
+                "wheels": [
+                    self._write_fake_wheel(wheels_dir, "attrs", "26.1.0", []),
+                    self._write_fake_wheel(wheels_dir, "hio", "0.9.1", ["lmdb>=2.5.0"]),
+                    self._write_fake_wheel(wheels_dir, "keri", "2.9.0", ["hio>=0.9.0", "lmdb==2.5.1"]),
+                ],
+                "dependency_exclusions": [
+                    {"owner": "hio", "requirement": "lmdb==2.3.0"},
+                    {"owner": "keri", "requirement": "lmdb==2.5.1"},
+                ],
+            }
+            with self.assertRaisesRegex(RuntimeError, "dependency exclusion mismatch"):
+                verifier.dependency_report(Path(temporary), closure)
+
+    def test_forbidden_browser_modules_are_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            (root / "app").mkdir()
+            (root / "app" / "bad.py").write_text("import lmdb\n")
+            with self.assertRaisesRegex(RuntimeError, "forbidden browser import lmdb"):
+                verifier.verify_no_forbidden_browser_modules(root, {"app/bad.py": {}})
+            (root / "app" / "bad.py").write_text("from hio.core.http import clienting\n")
+            with self.assertRaisesRegex(RuntimeError, "forbidden browser import hio.core.http"):
+                verifier.verify_no_forbidden_browser_modules(root, {"app/bad.py": {}})
+            (root / "app" / "bad.py").write_text("import keri.app.httping\n")
+            with self.assertRaisesRegex(RuntimeError, "forbidden browser import keri.app.httping"):
+                verifier.verify_no_forbidden_browser_modules(root, {"app/bad.py": {}})
+            with self.assertRaisesRegex(RuntimeError, "forbidden lmdb artifact"):
+                verifier.verify_no_forbidden_browser_modules(root, {"wheels/lmdb-2.3.0-cp314-cp314-wasm32.whl": {}})
 
 
 if __name__ == "__main__":

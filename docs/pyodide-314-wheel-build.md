@@ -10,14 +10,14 @@ The browser uses Pyodide 314.0.5, Python 3.14.2, Emscripten 5.0.3, and ABI
 `pyemscripten_2026_0_wasm32`. The selected set has 34 normal distributions.
 Only the declared HIO and Keripy LMDB requirements are excluded in the browser.
 
-The compiled-wheel baseline is the earlier accepted wheelhouse manifest with
+To rebuild the historical baseline, use the wheelhouse manifest with
 SHA-256 `226411ef256e54c3382f5f845863a032eb13b61ace952b89a6aac04585900af9`.
 Its compiled artifacts remain unchanged when normal HIO and Keripy source
 wheels are replaced. Building those compiled artifacts from scratch remains a
 separate toolchain procedure. The public source producer below verifies and
 reuses the selected baseline bytes.
 
-## Build normal source wheels
+## Rebuild the baseline HIO and Keripy wheels
 
 `scripts/build_runtime_source.py` accepts a verified baseline, a source
 declaration, and package provenance. It builds each HIO and Keripy wheel twice,
@@ -84,28 +84,16 @@ promoting a changed wheel.
 
 ## Acquire, build, and verify
 
-For a published runtime-source archive, supply both archive and manifest
-identities. The CI workflow pins the public URL and both digests in Git so
-fork PRs can use the same input. Update all three values together when the
-runtime source changes. Manual workflow runs can supply a different URL and
-both matching digests.
+Use `npm run prepare:runtime` for the default IPEX input. A branch workflow dispatch can instead supply a complete source archive URL, its SHA-256 digest, and its manifest digest.
 
 ```bash
-python3 scripts/acquire_runtime_source.py \
-  --url "$FORTWEB_RUNTIME_SOURCE_URL" \
-  --sha256 "$FORTWEB_RUNTIME_SOURCE_ARCHIVE_SHA256" \
-  --manifest-sha256 "$FORTWEB_RUNTIME_SOURCE_MANIFEST_SHA256" \
-  --output build/runtime-source
-
-export FORTWEB_RUNTIME_SOURCE_MANIFEST=build/runtime-source/manifest.json
-export FORTWEB_RUNTIME_SOURCE_MANIFEST_SHA256=<manifest-sha256>
+npm run prepare:runtime
 npm ci
 npm run typecheck
 npm run build:runtime
 npm run check:runtime-js
 python3 scripts/verify_runtime_tree.py \
   --runtime-dir dist/runtime \
-  --source-manifest "$FORTWEB_RUNTIME_SOURCE_MANIFEST" \
   --inventory-output test-results/runtime-inventory.json \
   --report-output test-results/runtime-verification.json
 ```
@@ -117,7 +105,7 @@ come from the generated inventory, not a previous acceptance run.
 
 ## Browser and package proof
 
-Run the wheelhouse, WebBaser lifecycle, runtime canary, and application suites.
+Run the required two-wallet test with `npm run test:e2e:two-wallets`. CI also runs the wheelhouse, WebBaser lifecycle, runtime canary, and application suites.
 The lifecycle suite uses new workers for persistence and recovery. It checks
 multi-witness receipt validation, invalid and repeated receipts, nested EXN
 storage, OOBI resolution, and absence after clear.

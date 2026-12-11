@@ -10,6 +10,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import urljoin
 
 
@@ -165,6 +166,106 @@ class RuntimePackageUrlTest(unittest.TestCase):
                 "0" * 64,
                 "https://appassets.androidplatform.net/runtime/",
             )
+
+    def test_structural_lmdb_exclusions_accept_arbitrary_hio_keri_versions(self):
+        manifest = json.loads(CLOSURE_PATH.read_text())
+        for wheel in manifest["wheels"]:
+            if wheel["normalized_name"] == "hio":
+                wheel["version"] = "0.9.99"
+            elif wheel["normalized_name"] == "keri":
+                wheel["version"] = "2.9.0.dev3"
+        manifest["dependency_exclusions"] = [
+            {"owner": "hio", "requirement": "lmdb>=2.4.0"},
+            {"owner": "keri", "requirement": "lmdb==2.4.1"},
+        ]
+        validated = runtime_packages._validate_manifest(
+            manifest,
+            "https://appassets.androidplatform.net/runtime/runtime-closure.json",
+            "0" * 64,
+            "https://appassets.androidplatform.net/runtime/",
+        )
+        self.assertEqual(validated["dependency_exclusions"], manifest["dependency_exclusions"])
+
+    def test_manifest_rejects_invalid_or_unauthorized_dependency_exclusions(self):
+        base = "https://appassets.androidplatform.net/runtime/"
+        invalid_cases = [
+            [],
+            [{"owner": "hio", "requirement": "msgpack==1.2.2"}],
+            [{"owner": "hio", "requirement": "lmdb-extra==1.0.0"}],
+            [{"owner": "hio", "requirement": "lmdb invalid"}],
+            [{"owner": "attrs", "requirement": "lmdb==2.3.0"}],
+            [
+                {"owner": "keri", "requirement": "lmdb==2.3.0"},
+                {"owner": "hio", "requirement": "lmdb==2.3.0"},
+            ],
+            [
+                {"owner": "hio", "requirement": "lmdb==2.3.0"},
+                {"owner": "hio", "requirement": "lmdb>=2.0.0"},
+            ],
+            [{"owner": "hio", "requirement": "lmdb==2.3.0", "extra": "bad"}],
+        ]
+        for exclusions in invalid_cases:
+            with self.subTest(exclusions=exclusions):
+                manifest = json.loads(CLOSURE_PATH.read_text())
+                manifest["dependency_exclusions"] = exclusions
+                with self.assertRaisesRegex(RuntimeError, "dependency exclusions mismatch"):
+                    runtime_packages._validate_manifest(
+                        manifest,
+                        base + "runtime-closure.json",
+                        "0" * 64,
+                        base,
+                    )
+
+    def test_installed_report_enforces_exact_lmdb_exclusions(self):
+        class _FakeDist:
+            def __init__(self, name, version, requires):
+                self.metadata = {"Name": name, "Requires-Python": ">=3.14"}
+                self.version = version
+                self.requires = list(requires)
+                self.files = []
+
+        expected = {"attrs": "26.1.0", "hio": "0.7.21", "keri": "2.1.0.dev1"}
+        approved = [
+            {"owner": "hio", "requirement": "lmdb==2.3.0"},
+            {"owner": "keri", "requirement": "lmdb==2.3.0"},
+        ]
+
+        matching_dists = [
+            _FakeDist("attrs", "26.1.0", []),
+            _FakeDist("hio", "0.7.21", ["lmdb==2.3.0"]),
+            _FakeDist("keri", "2.1.0.dev1", ["hio==0.7.21", "lmdb==2.3.0"]),
+        ]
+        with patch.object(runtime_packages.importlib.metadata, "distributions", return_value=matching_dists):
+            _, edges, exclusions = runtime_packages._installed_report(expected, approved)
+            self.assertEqual(exclusions, approved)
+            self.assertEqual(len(edges), 1)
+
+        drifted_dists = [
+            _FakeDist("attrs", "26.1.0", []),
+            _FakeDist("hio", "0.7.21", ["lmdb>=1.7.5"]),
+            _FakeDist("keri", "2.1.0.dev1", ["hio==0.7.21", "lmdb==2.3.0"]),
+        ]
+        with patch.object(runtime_packages.importlib.metadata, "distributions", return_value=drifted_dists):
+            with self.assertRaisesRegex(RuntimeError, "unexpected LMDB exclusion"):
+                runtime_packages._installed_report(expected, approved)
+
+        missing_exclusion_dists = [
+            _FakeDist("attrs", "26.1.0", []),
+            _FakeDist("hio", "0.7.21", []),
+            _FakeDist("keri", "2.1.0.dev1", ["hio==0.7.21", "lmdb==2.3.0"]),
+        ]
+        with patch.object(runtime_packages.importlib.metadata, "distributions", return_value=missing_exclusion_dists):
+            with self.assertRaisesRegex(RuntimeError, "LMDB exclusion set mismatch"):
+                runtime_packages._installed_report(expected, approved)
+
+        unauthorized_owner_dists = [
+            _FakeDist("attrs", "26.1.0", ["lmdb==2.3.0"]),
+            _FakeDist("hio", "0.7.21", ["lmdb==2.3.0"]),
+            _FakeDist("keri", "2.1.0.dev1", ["hio==0.7.21", "lmdb==2.3.0"]),
+        ]
+        with patch.object(runtime_packages.importlib.metadata, "distributions", return_value=unauthorized_owner_dists):
+            with self.assertRaisesRegex(RuntimeError, "unexpected LMDB exclusion"):
+                runtime_packages._installed_report(expected, approved)
 
 
 if __name__ == "__main__":

@@ -133,6 +133,63 @@ class IdentifierNamespaceTest(unittest.TestCase):
         self.assertIs(hby.habByPre("internal"), internal)
 
 
+class IdentifierOobiTest(unittest.TestCase):
+    def identifier(self, witnesses, receipts, urls, *, toad=1):
+        vaulting = _load_module()
+        aid = "Econtroller"
+        event = SimpleNamespace(said="Elatest", preb=aid.encode(), saidb=b"Elatest")
+        kever = SimpleNamespace(wits=witnesses, sn=2, serder=event)
+        db = SimpleNamespace(
+            fullyWitnessed=lambda _event: len(receipts) >= toad,
+            wigs=SimpleNamespace(get=lambda keys: receipts if keys == (event.preb, event.saidb) else []),
+        )
+        hab = SimpleNamespace(
+            pre=aid, name="Alice", kever=kever, db=db,
+            fetchUrl=lambda eid, scheme: urls.get((eid, scheme)),
+        )
+        hby = SimpleNamespace(habByPre=lambda _aid: hab, habByName=lambda _alias: hab)
+        return vaulting._get_identifier_record(hby, aid)
+
+    def test_share_link_uses_receipted_current_witness_and_https(self):
+        record = self.identifier(
+            ["Bpending", "Bcurrent"],
+            [SimpleNamespace(index=1)],
+            {
+                ("Bpending", "https"): "https://pending.test",
+                ("Bcurrent", "http"): "http://current.test:5642",
+                ("Bcurrent", "https"): "https://current.test/",
+                ("Bretired", "https"): "https://retired.test",
+            },
+        )
+        self.assertEqual(record["aid"], "Econtroller")
+        self.assertEqual(record["lastEventDigest"], "Elatest")
+        self.assertEqual(record["oobi"], "https://current.test/oobi/Econtroller/witness/Bcurrent")
+
+    def test_usable_http_witness_is_fallback_when_https_has_no_public_route(self):
+        record = self.identifier(
+            ["Bcurrent"], [SimpleNamespace(index=0)],
+            {
+                ("Bcurrent", "https"): "https://current.test/private",
+                ("Bcurrent", "http"): "http://current.test:5642",
+            },
+        )
+        self.assertEqual(record["oobi"], "http://current.test:5642/oobi/Econtroller/witness/Bcurrent")
+
+    def test_unavailable_links_do_not_expose_unwitnessed_or_unsupported_routes(self):
+        for witnesses, receipts, urls, toad in (
+            ([], [], {}, 0),
+            (["Bcurrent"], [], {("Bcurrent", "https"): "https://current.test"}, 1),
+            (["Bcurrent", "Bpending"], [SimpleNamespace(index=0)],
+             {("Bcurrent", "https"): "https://current.test"}, 2),
+            (["Bcurrent"], [SimpleNamespace(index=0)], {}, 1),
+            (["Bcurrent"], [SimpleNamespace(index=0)],
+             {("Bcurrent", "https"): "https://user:secret@current.test/?token=private",
+              ("Bcurrent", "http"): "tcp://current.test"}, 1),
+        ):
+            with self.subTest(witnesses=witnesses, urls=urls, toad=toad):
+                self.assertEqual(self.identifier(witnesses, receipts, urls, toad=toad)["oobi"], "")
+
+
 class VaultSetupTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.vaulting = _load_module()

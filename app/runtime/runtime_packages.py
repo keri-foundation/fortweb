@@ -39,10 +39,14 @@ EXPECTED_MANIFEST_KEYS = {
     "install_order",
     "dependency_exclusions",
 }
-ALLOWED_LMDB_REQUIREMENTS = {
-    ("hio", "lmdb>=1.7.5"),
-    ("keri", "lmdb==2.1.1"),
-}
+ALLOWED_LMDB_EXCLUSION_OWNERS = frozenset({"hio", "keri"})
+_LMDB_SPEC_CLAUSE = r"(?:===|==|!=|<=|>=|~=|<|>)\s*[A-Za-z0-9._*+-]+"
+_LMDB_REQUIREMENT_PATTERN = re.compile(
+    rf"^(?P<name>[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)"
+    rf"(?:\s*(?:\(\s*{_LMDB_SPEC_CLAUSE}(?:\s*,\s*{_LMDB_SPEC_CLAUSE})*\s*\)"
+    rf"|{_LMDB_SPEC_CLAUSE}(?:\s*,\s*{_LMDB_SPEC_CLAUSE})*))?"
+    rf"(?:\s*;\s*.+)?$"
+)
 
 _TASK = None
 _RESULT = None
@@ -190,6 +194,41 @@ def _match_file(by_path, path, *, sha256=None, size=None):
     return row
 
 
+def _validate_dependency_exclusions(raw_exclusions, expected_distributions):
+    if "lmdb" in expected_distributions:
+        raise RuntimeError("lmdb distribution is not allowed in the browser runtime")
+    if not isinstance(raw_exclusions, list) or not raw_exclusions:
+        raise RuntimeError(f"package manifest dependency exclusions mismatch: {raw_exclusions}")
+    exclusions = []
+    owners = []
+    for entry in raw_exclusions:
+        if not isinstance(entry, dict) or set(entry) != {"owner", "requirement"}:
+            raise RuntimeError(f"package manifest dependency exclusions mismatch: {raw_exclusions}")
+        owner = entry["owner"]
+        requirement = entry["requirement"]
+        if (
+            not isinstance(owner, str)
+            or owner not in ALLOWED_LMDB_EXCLUSION_OWNERS
+            or owner not in expected_distributions
+        ):
+            raise RuntimeError(f"package manifest dependency exclusions mismatch: {raw_exclusions}")
+        if (
+            not isinstance(requirement, str)
+            or not requirement
+            or requirement != requirement.strip()
+            or any(ord(character) < 32 or ord(character) == 127 for character in requirement)
+        ):
+            raise RuntimeError(f"package manifest dependency exclusions mismatch: {raw_exclusions}")
+        match = _LMDB_REQUIREMENT_PATTERN.fullmatch(requirement)
+        if match is None or _canonicalize(match.group("name")) != "lmdb":
+            raise RuntimeError(f"package manifest dependency exclusions mismatch: {raw_exclusions}")
+        owners.append(owner)
+        exclusions.append({"owner": owner, "requirement": requirement})
+    if len(set(owners)) != len(owners) or owners != sorted(owners):
+        raise RuntimeError(f"package manifest dependency exclusions mismatch: {raw_exclusions}")
+    return exclusions
+
+
 def _validate_manifest(manifest, manifest_url, manifest_sha256, package_base):
     if (
         not isinstance(manifest, dict)
@@ -226,13 +265,6 @@ def _validate_manifest(manifest, manifest_url, manifest_sha256, package_base):
         raise RuntimeError("manifest must contain 34 wheel rows")
     if not isinstance(install_order, list) or len(install_order) != 34:
         raise RuntimeError("manifest install_order must contain 34 entries")
-
-    exclusions = manifest.get("dependency_exclusions")
-    if exclusions != [
-        {"owner": "hio", "requirement": "lmdb>=1.7.5"},
-        {"owner": "keri", "requirement": "lmdb==2.1.1"},
-    ]:
-        raise RuntimeError(f"package manifest dependency exclusions mismatch: {exclusions}")
 
     by_path = _file_index(manifest)
     if len(by_path) != 39:
@@ -287,6 +319,11 @@ def _validate_manifest(manifest, manifest_url, manifest_sha256, package_base):
         }
         expected_distributions[name] = version
 
+    exclusions = _validate_dependency_exclusions(
+        manifest.get("dependency_exclusions"),
+        expected_distributions,
+    )
+
     if len(set(install_order)) != len(install_order) or set(install_order) != set(wheel_rows):
         raise RuntimeError("manifest install_order is not an exact wheel permutation")
 
@@ -316,6 +353,7 @@ def _validate_manifest(manifest, manifest_url, manifest_sha256, package_base):
         "wheels": wheel_rows,
         "install_order": list(install_order),
         "expected_distributions": expected_distributions,
+        "dependency_exclusions": exclusions,
     }
 
 
@@ -327,7 +365,7 @@ async def _load_package(url):
         await pending
 
 
-def _installed_report(expected):
+def _installed_report(expected, approved_exclusions):
     from packaging.markers import default_environment
     from packaging.requirements import Requirement
     from packaging.version import Version
@@ -371,8 +409,15 @@ def _installed_report(expected):
         "platform_system": "Emscripten",
         "extra": "",
     })
+    approved_exclusions = _validate_dependency_exclusions(approved_exclusions, expected)
+    for row in approved_exclusions:
+        parsed_exclusion = Requirement(row["requirement"])
+        if _canonicalize(parsed_exclusion.name) != "lmdb":
+            raise RuntimeError(f"package manifest dependency exclusions mismatch: {approved_exclusions}")
+
     dependency_edges = []
     exclusions = []
+    allowed = {(row["owner"], row["requirement"]) for row in approved_exclusions}
     for owner in sorted(installed):
         for raw in installed[owner]["requires"]:
             requirement = Requirement(raw)
@@ -381,7 +426,7 @@ def _installed_report(expected):
             dependency = _canonicalize(requirement.name)
             if dependency == "lmdb":
                 edge = (owner, raw)
-                if edge not in ALLOWED_LMDB_REQUIREMENTS:
+                if owner not in ALLOWED_LMDB_EXCLUSION_OWNERS or edge not in allowed:
                     raise RuntimeError(f"unexpected LMDB exclusion: {edge}")
                 exclusions.append({"owner": owner, "requirement": raw})
                 continue
@@ -392,7 +437,7 @@ def _installed_report(expected):
             dependency_edges.append({"owner": owner, "requirement": raw, "selected": dependency})
 
     actual_exclusions = {(item["owner"], item["requirement"]) for item in exclusions}
-    if actual_exclusions != ALLOWED_LMDB_REQUIREMENTS:
+    if actual_exclusions != allowed:
         raise RuntimeError(f"LMDB exclusion set mismatch: {sorted(actual_exclusions)}")
     return installed, dependency_edges, exclusions
 
@@ -416,7 +461,7 @@ async def _load():
 
     from packaging.tags import sys_tags
 
-    installed, dependency_edges, exclusions = _installed_report(result["expected_distributions"])
+    installed, dependency_edges, exclusions = _installed_report(result["expected_distributions"], result["dependency_exclusions"])
     pyodide = importlib.import_module("pyodide")
     actual_runtime = {
         "pyodide": str(getattr(pyodide, "__version__", "")),
