@@ -13,9 +13,11 @@ export interface ModalProps {
     tone?: "default" | "danger";
     actions?: ModalAction[];
     onClose?: () => void;
+    canDismiss?: () => boolean;
 }
 
 export interface ModalController {
+    element: HTMLElement;
     open: () => void;
     close: () => void;
     destroy: () => void;
@@ -110,7 +112,7 @@ export function createModal(props: ModalProps): ModalController {
         if (event.key === "Escape") {
             event.preventDefault();
             event.stopPropagation();
-            close();
+            if (props.canDismiss?.() !== false) close();
             return;
         }
         if (event.key !== "Tab") return;
@@ -150,7 +152,7 @@ export function createModal(props: ModalProps): ModalController {
     }
 
     root.querySelectorAll("[data-dismiss]").forEach((el) => {
-        el.addEventListener("click", close);
+        el.addEventListener("click", () => { if (props.canDismiss?.() !== false) close(); });
     });
 
     function open(): void {
@@ -178,5 +180,5 @@ export function createModal(props: ModalProps): ModalController {
         removeRoot();
     }
 
-    return { open, close, destroy };
+    return { element: root, open, close, destroy };
 }

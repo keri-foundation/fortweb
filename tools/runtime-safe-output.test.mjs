@@ -191,7 +191,7 @@ test('builder accepts a valid owned scratch child', () => {
 test('independent verifier rejects extra config keys and missing worker sources', () => {
     const configPath = path.join(VALID_TARGET, 'pyscript-ci.toml');
     const originalConfig = readFileSync(configPath);
-    const python = path.join(PROJECT_DIR, '.venv-pyodide-314/bin/python');
+    const python = process.env.FORTWEB_PYTHON ?? 'python3';
     const verifier = path.join(PROJECT_DIR, 'scripts/verify_runtime_tree.py');
     try {
         writeFileSync(configPath, `version = "https://example.test/pyodide.mjs"\n${originalConfig.toString('utf8')}`);
@@ -237,7 +237,7 @@ test('builder and verifier reject forbidden application payload classes', () => 
         const build = runBuilder(['--out-dir', path.relative(PROJECT_DIR, VALID_TARGET)]);
         assert.notEqual(build.status, 0);
         assert.match(build.stderr, /forbidden application input file type/);
-        const python = path.join(PROJECT_DIR, '.venv-pyodide-314/bin/python');
+        const python = process.env.FORTWEB_PYTHON ?? 'python3';
         const verifier = path.join(PROJECT_DIR, 'scripts/verify_runtime_tree.py');
         const verify = spawnSync(python, [verifier, '--runtime-dir', VALID_TARGET], {
             cwd: PROJECT_DIR,
@@ -272,7 +272,7 @@ test('builder rejects forbidden application directories', () => {
 test('independent verifier rejects a symlink runtime root', () => {
     removeExact(VERIFIER_LINK);
     symlinkSync(VALID_TARGET, VERIFIER_LINK, 'dir');
-    const python = path.join(PROJECT_DIR, '.venv-pyodide-314/bin/python');
+    const python = process.env.FORTWEB_PYTHON ?? 'python3';
     const verifier = path.join(PROJECT_DIR, 'scripts/verify_runtime_tree.py');
     const result = spawnSync(python, [verifier, '--runtime-dir', VERIFIER_LINK], {
         cwd: PROJECT_DIR,

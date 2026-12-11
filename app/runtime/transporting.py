@@ -532,7 +532,6 @@ async def post_cesr(
 ):
     headers = {
         "Content-Type": CESR_CONTENT_TYPE,
-        "Content-Length": str(len(body)),
     }
     if attachment:
         headers[CESR_ATTACHMENT_HEADER] = bytes(attachment).decode("utf-8")
@@ -565,7 +564,6 @@ async def post_cesr_stream(
     raw = bytes(ims)
     headers = {
         "Content-Type": CESR_CONTENT_TYPE,
-        "Content-Length": str(len(raw)),
     }
     if destination:
         headers[CESR_DESTINATION_HEADER] = destination
@@ -636,6 +634,8 @@ def parse_cesr_reply(
     expected_route: str = "",
     expected_sender: str = "",
     expected_ilks: tuple[str, ...] = ("exn",),
+    expected_request_said: str = "",
+    expected_receiver: str = "",
 ):
     ims = bytearray(raw_bytes or b"")
     if attachment_header:
@@ -689,6 +689,13 @@ def parse_cesr_reply(
     payload = last.ked.get("a", {})
     if not isinstance(payload, dict):
         payload = {}
+
+    if expected_request_said:
+        accepted = hby.db.exns.get(keys=(last.said,))
+        if (ilk != "exn" or accepted is None or accepted.raw != last.raw
+                or last.ked.get("ri") != expected_receiver
+                or payload.get("request_said") != expected_request_said):
+            raise vaulting.RuntimeFault("BAD_RESPONSE", "KF service did not return a verified reply bound to the request.")
 
     return {
         "ilk": ilk,
@@ -797,6 +804,7 @@ async def send_kf_exn(
     expected_sender: str = "",
     expected_ilks: tuple[str, ...] = ("rpy", "exn"),
     timeout_ms: int | None = None,
+    require_bound_reply: bool = False,
 ):
     modules = vaulting.load_modules()
     if surface_name:
@@ -833,4 +841,6 @@ async def send_kf_exn(
         expected_route=route,
         expected_sender=expected_sender,
         expected_ilks=expected_ilks,
+        expected_request_said=serder.said if require_bound_reply else "",
+        expected_receiver=hab.pre if require_bound_reply else "",
     )

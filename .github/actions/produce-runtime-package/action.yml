@@ -10,19 +10,13 @@ description: >-
 
 inputs:
   runtime_source_url:
-    description: >-
-      Public HTTPS URL of the reviewed runtime source archive. Empty means the
-      reviewed pin declared by this action.
+    description: Optional full source archive. Supply both digests when overriding the pinned IPEX runtime.
     required: false
   runtime_source_archive_sha256:
-    description: >-
-      Lowercase SHA-256 digest of the reviewed runtime source archive. Empty
-      means the reviewed pin declared by this action.
+    description: SHA-256 digest of the override archive.
     required: false
   runtime_source_manifest_sha256:
-    description: >-
-      Lowercase SHA-256 digest of manifest.json inside the archive. Empty means
-      the reviewed pin declared by this action.
+    description: SHA-256 digest of manifest.json inside the override archive.
     required: false
   runtime_source_manifest:
     description: Path of manifest.json inside the acquired runtime source.
@@ -63,62 +57,39 @@ outputs:
 runs:
   using: composite
   steps:
-    # Publish the reviewed source inputs once so every later step inherits exactly
-    # the same values. This mirrors the job-level environment of the original
-    # single-workflow producer without duplicating it per step.
-    - name: Export reviewed runtime source inputs
-      shell: bash
-      env:
-        SOURCE_URL: ${{ inputs.runtime_source_url }}
-        SOURCE_ARCHIVE_SHA256: ${{ inputs.runtime_source_archive_sha256 }}
-        SOURCE_MANIFEST: ${{ inputs.runtime_source_manifest }}
-        SOURCE_MANIFEST_SHA256: ${{ inputs.runtime_source_manifest_sha256 }}
-      run: |
-        set -euo pipefail
-        # The reviewed runtime source pin is declared here and nowhere else, so no
-        # consuming workflow can silently build the package from a different
-        # runtime. A caller may still override it for a deliberate dispatch run.
-        DEFAULT_SOURCE_URL='https://github.com/keri-foundation/fortweb/releases/download/runtime-source-pyodide-314-hio-0.7.20-20260910/runtime-source.tar.gz'
-        DEFAULT_SOURCE_ARCHIVE_SHA256='394db70ecbed6e5718e6ec0afbcb43eaf6384e2ab78218e55067ec9e5d83fb34'
-        DEFAULT_SOURCE_MANIFEST_SHA256='371ef8cb8c6641b68afe6799931678435e2a629dcf4aa7ba2e344efab5a10f32'
-        SOURCE_URL="${SOURCE_URL:-$DEFAULT_SOURCE_URL}"
-        SOURCE_ARCHIVE_SHA256="${SOURCE_ARCHIVE_SHA256:-$DEFAULT_SOURCE_ARCHIVE_SHA256}"
-        SOURCE_MANIFEST_SHA256="${SOURCE_MANIFEST_SHA256:-$DEFAULT_SOURCE_MANIFEST_SHA256}"
-        SOURCE_MANIFEST="${SOURCE_MANIFEST:-build/runtime-source/manifest.json}"
-        for value in "$SOURCE_URL" "$SOURCE_ARCHIVE_SHA256" "$SOURCE_MANIFEST" "$SOURCE_MANIFEST_SHA256"; do
-          case "$value" in
-            *$'\n'*) echo "runtime source inputs must not contain newlines"; exit 1 ;;
-          esac
-        done
-        {
-          printf 'FORTWEB_RUNTIME_SOURCE_URL=%s\n' "$SOURCE_URL"
-          printf 'FORTWEB_RUNTIME_SOURCE_ARCHIVE_SHA256=%s\n' "$SOURCE_ARCHIVE_SHA256"
-          printf 'FORTWEB_RUNTIME_SOURCE_MANIFEST=%s\n' "$SOURCE_MANIFEST"
-          printf 'FORTWEB_RUNTIME_SOURCE_MANIFEST_SHA256=%s\n' "$SOURCE_MANIFEST_SHA256"
-        } >> "$GITHUB_ENV"
-
     - name: Install dependencies
       shell: bash
       run: npm ci
 
-    - name: Acquire reviewed runtime source
+    - name: Prepare the verified runtime source
       shell: bash
+      env:
+        SOURCE_URL: ${{ inputs.runtime_source_url }}
+        ARCHIVE_SHA256: ${{ inputs.runtime_source_archive_sha256 }}
+        MANIFEST_SHA256: ${{ inputs.runtime_source_manifest_sha256 }}
+        SOURCE_MANIFEST: ${{ inputs.runtime_source_manifest }}
       run: |
         set -euo pipefail
-        python3 scripts/acquire_runtime_source.py \
-          --url "$FORTWEB_RUNTIME_SOURCE_URL" \
-          --sha256 "$FORTWEB_RUNTIME_SOURCE_ARCHIVE_SHA256" \
-          --manifest-sha256 "$FORTWEB_RUNTIME_SOURCE_MANIFEST_SHA256" \
-          --output build/runtime-source
+        if [[ -n "$SOURCE_URL$ARCHIVE_SHA256$MANIFEST_SHA256" ]]; then
+          python3 scripts/acquire_runtime_source.py \
+            --url "$SOURCE_URL" --sha256 "$ARCHIVE_SHA256" \
+            --manifest-sha256 "$MANIFEST_SHA256" --output build/runtime-source
+        else
+          npm run prepare:runtime
+          MANIFEST_SHA256=$(node -p "require('./ci/ipex-runtime-source.json').manifest_sha256")
+        fi
+        [[ "$SOURCE_MANIFEST" != *$'\n'* && "$SOURCE_MANIFEST" != *$'\r'* ]]
+        {
+          printf 'FORTWEB_RUNTIME_SOURCE_MANIFEST=%s\n' "$SOURCE_MANIFEST"
+          printf 'FORTWEB_RUNTIME_SOURCE_MANIFEST_SHA256=%s\n' "$MANIFEST_SHA256"
+        } >> "$GITHUB_ENV"
 
     - name: Install verified Python build tools
       shell: bash
       run: |
         set -euo pipefail
-        python3 -m pip install --disable-pip-version-check --no-index --no-deps \
-          build/runtime-source/wheelhouse/packaging-26.1-py3-none-any.whl \
-          build/runtime-source/wheelhouse/setuptools-83.0.0-py3-none-any.whl \
-          build/runtime-source/wheelhouse/wheel-0.47.0-py3-none-any.whl
+        python3 -m pip install --disable-pip-version-check --no-index --no-deps --force-reinstall \
+          --find-links build/runtime-source/wheelhouse packaging setuptools wheel
 
     - name: Typecheck
       shell: bash
@@ -135,6 +106,7 @@ runs:
         node --test \
           tools/deterministic-zip.test.mjs \
           tools/direct-cli.test.mjs \
+          tools/python-dependency-closure.test.mjs \
           tools/runtime-package-base.test.mjs \
           tools/runtime-package-manifest.test.mjs \
           tools/runtime-package-release.test.mjs \
@@ -142,14 +114,7 @@ runs:
           tools/runtime-publication-workflow.test.mjs \
           tools/verify-fortweb-release.test.mjs \
           tools/verify-runtime-package.test.mjs
-        python3 -m unittest \
-          python/test_acquire_runtime_source.py \
-          python/test_build_runtime_source.py \
-          python/test_serve_local.py \
-          python/test_serve_runtime_browser.py \
-          python/test_transporting.py \
-          python/test_onboarding.py \
-          python/test_vaulting.py
+        FORTWEB_WHEELHOUSE_ROOT=build/runtime-source npm run test:runtime-python-contracts
 
     - name: Check runtime JS
       shell: bash

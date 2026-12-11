@@ -1,8 +1,12 @@
+import functools
 import tempfile
+import threading
 import unittest
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from scripts.serve_local import FortWebRequestHandler, _contained_path
+from scripts.serve_local import FortWebRequestHandler, FortWebServer, _contained_path
 
 
 class ContainedPathTest(unittest.TestCase):
@@ -103,6 +107,61 @@ class ProxyTargetTest(unittest.TestCase):
             self._target("/_fortweb_proxy/http/example.com:9723/bootstrap/config")
         with self.assertRaises(ValueError):
             self._target("/_fortweb_proxy/http/127.0.0.1/bootstrap/config")
+
+
+class ProxyResponseTest(unittest.TestCase):
+    def _serve(self, server):
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        return server.server_address[1]
+
+    def test_streams_event_before_upstream_eof(self):
+        first = b"id: 1\ndata: first\n\n"
+        second = b"id: 2\ndata: second\n\n"
+        release = threading.Event()
+        first_written = threading.Event()
+
+        class Upstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self._chunk(first)
+                first_written.set()
+                if release.wait(5):
+                    self._chunk(second)
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+
+            def _chunk(self, data):
+                self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
+                self.wfile.flush()
+
+        upstream = self._serve(ThreadingHTTPServer(("127.0.0.1", 0), Upstream))
+        handler = functools.partial(FortWebRequestHandler, fortweb_root=Path.cwd())
+        proxy = self._serve(FortWebServer(("127.0.0.1", 0), handler))
+        connection = HTTPConnection("127.0.0.1", proxy, timeout=2)
+        try:
+            connection.request("GET", f"/_fortweb_proxy/http/127.0.0.1:{upstream}/mailbox")
+            self.assertTrue(first_written.wait(2))
+            response = connection.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.getheader("Content-Type"), "text/event-stream; charset=utf-8")
+            self.assertEqual(response.getheader("Cross-Origin-Embedder-Policy"), "require-corp")
+            self.assertIsNone(response.getheader("Transfer-Encoding"))
+            self.assertIsNone(response.getheader("Content-Length"))
+            self.assertEqual(response.read(len(first)), first)
+            release.set()
+            self.assertEqual(response.read(), second)
+        finally:
+            release.set()
+            connection.close()
 
 
 if __name__ == "__main__":

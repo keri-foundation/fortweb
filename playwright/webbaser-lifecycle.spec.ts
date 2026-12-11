@@ -53,6 +53,7 @@ type RuntimeManifest = {
     install_order: string[];
     wheels: Array<{ filename: string; normalized_name: string; version: string; sha256: string; bytes: number }>;
     files: Array<{ path: string; sha256: string; bytes: number }>;
+    dependency_exclusions: Array<{ owner: string; requirement: string }>;
 };
 
 type Harness = {
@@ -117,6 +118,14 @@ const EXPECTED_WHEEL_HASHES = Object.fromEntries(MANIFEST.wheels.map(({ filename
 const EXPECTED_DISTRIBUTIONS = Object.fromEntries(
     MANIFEST.wheels.map(({ normalized_name, version }) => [normalized_name, version]),
 );
+const EXPECTED_EXCLUSIONS = MANIFEST.dependency_exclusions;
+if (
+    !Array.isArray(EXPECTED_EXCLUSIONS)
+    || EXPECTED_EXCLUSIONS.length === 0
+    || EXPECTED_EXCLUSIONS.some((entry) => !["hio", "keri"].includes(entry.owner) || !/^lmdb(?:\s|$|[(=<>!~;])/i.test(entry.requirement))
+) {
+    throw new Error(`Invalid runtime dependency_exclusions: ${JSON.stringify(EXPECTED_EXCLUSIONS)}`);
+}
 const EXPECTED_VAULTLESS_SETTINGS = {
     tempDatastore: false,
     storageBackend: "Browser IndexedDB via WebBaser and WebKeeper",
@@ -386,10 +395,7 @@ function assertClosure(closure: PackageClosure): void {
     expect(Object.fromEntries(
         Object.entries(closure.installed_distributions).map(([name, row]) => [name, row.version]),
     )).toEqual(EXPECTED_DISTRIBUTIONS);
-    expect(closure.exclusions).toEqual([
-        { owner: "hio", requirement: "lmdb>=1.7.5" },
-        { owner: "keri", requirement: "lmdb==2.1.1" },
-    ]);
+    expect(closure.exclusions).toEqual(EXPECTED_EXCLUSIONS);
     expect(closure.forbidden_imports).toEqual([]);
 }
 
@@ -462,16 +468,85 @@ function expectPhasePassed(result: PhaseResult, phase: string): void {
     expect(Object.fromEntries(
         Object.entries(closure?.installed_distributions ?? {}).map(([name, row]) => [name, row.version]),
     )).toEqual(EXPECTED_DISTRIBUTIONS);
-    expect(closure?.exclusions).toEqual([
-        { owner: "hio", requirement: "lmdb>=1.7.5" },
-        { owner: "keri", requirement: "lmdb==2.1.1" },
-    ]);
+    expect(closure?.exclusions).toEqual(EXPECTED_EXCLUSIONS);
     expect(closure?.forbidden_imports).toEqual([]);
     for (const path of Object.values(result.runtime?.module_paths ?? {})) {
         expect(path).toContain("/site-packages/");
         expect(path).not.toContain("/fortweb/");
     }
 }
+
+test("packaged signed V2 Apply survives a fresh WebBaser worker", async ({ page, baseURL }) => {
+    test.skip(
+        EXPECTED_DISTRIBUTIONS["keri"] === "2.1.0.dev0" && process.env["FORTWEB_REQUIRE_V2_IPEX"] !== "1",
+        "published dev0 runtime predates the V2 IPEX package; set FORTWEB_REQUIRE_V2_IPEX=1 to prove the baseline failure",
+    );
+    test.setTimeout(180_000);
+    await page.goto(new URL(HARNESS_PATH, baseURL).toString());
+    await page.waitForFunction(() => (window as typeof window & { webbaserHarnessReady?: boolean }).webbaserHarnessReady === true);
+    const name = uniqueName("packaged-v2-apply");
+    const firstWorker = await bootWorker(page);
+    const accepted = await runPhase(page, { phase: "signed-apply", name });
+    expectPhasePassed(accepted, "signed-apply");
+    expect(accepted.fixtures).toMatchObject({
+        said: expect.any(String),
+        recipient: expect.any(String),
+        plan: expect.any(Array),
+    });
+    await terminateWorker(page, firstWorker);
+    const reopenedWorker = await bootWorker(page);
+    const reopened = await runPhase(page, { phase: "signed-apply", name, fixture: accepted.fixtures });
+    expectPhasePassed(reopened, "signed-apply");
+    expect(reopened.worker_id).not.toBe(accepted.worker_id);
+    expect(reopened.fixtures).toEqual(accepted.fixtures);
+    await terminateWorker(page, reopenedWorker);
+});
+
+test("legacy 2.1.0-dev0 WebBaser vault upgrades and survives repeat worker relaunch", async ({ page, baseURL }) => {
+    test.skip(
+        EXPECTED_DISTRIBUTIONS["keri"] === "2.1.0.dev0",
+        "dev0 runtime does not perform the dev0-to-dev1 WebBaser migration",
+    );
+    test.setTimeout(240_000);
+    await page.goto(new URL(HARNESS_PATH, baseURL).toString());
+    await page.waitForFunction(() => (window as typeof window & { webbaserHarnessReady?: boolean }).webbaserHarnessReady === true);
+    const name = uniqueName("legacy-dev0-upgrade");
+
+    const seedWorker = await bootWorker(page);
+    const seeded = await runPhase(page, { phase: "legacy-upgrade", name });
+    expectPhasePassed(seeded, "legacy-upgrade");
+    expect(seeded.fixtures).toMatchObject({
+        aid: expect.any(String),
+        digest: expect.any(String),
+        version: "2.1.0-dev0",
+        step: "seeded",
+    });
+    await terminateWorker(page, seedWorker);
+
+    const upgradeWorker = await bootWorker(page);
+    const upgraded = await runPhase(page, { phase: "legacy-upgrade", name, fixture: seeded.fixtures });
+    expectPhasePassed(upgraded, "legacy-upgrade");
+    expect(upgraded.worker_id).not.toBe(seeded.worker_id);
+    expect(upgraded.fixtures).toMatchObject({
+        aid: seeded.fixtures?.aid,
+        digest: seeded.fixtures?.digest,
+        version: "2.1.0-dev1",
+        step: "upgraded",
+    });
+    await terminateWorker(page, upgradeWorker);
+
+    const repeatWorker = await bootWorker(page);
+    const reopened = await runPhase(page, { phase: "legacy-upgrade", name, fixture: upgraded.fixtures });
+    expectPhasePassed(reopened, "legacy-upgrade");
+    expect(reopened.worker_id).not.toBe(upgraded.worker_id);
+    expect(reopened.fixtures).toMatchObject({
+        aid: seeded.fixtures?.aid,
+        digest: seeded.fixtures?.digest,
+        version: "2.1.0-dev1",
+        step: "reopened",
+    });
+    await terminateWorker(page, repeatWorker);
+});
 
 test("@smoke WebBaser persists and clears WebBaser state across explicit PyWorker lifetimes", async ({ page, baseURL }, testInfo) => {
     test.setTimeout(900_000);
@@ -507,6 +582,7 @@ test("@smoke WebBaser persists and clears WebBaser state across explicit PyWorke
         "aggregate-close-partial-failure-retry",
         "mixed-version-witness-receipt-ingestion",
         "multi-witness-receipts-from-parser",
+        "receipted-browser-identifier-oobi",
         "nested-v2-exn-stored-from-parser",
     ]));
     expect(created.fixtures).toBeTruthy();
@@ -1186,4 +1262,87 @@ test("@smoke WebBaser production worker reports a package preload failure withou
         network,
         worker_url: worker.url(),
     });
+});
+
+test("@smoke production worker imports verified schemas into only the open vault", async ({ page }) => {
+    test.setTimeout(PHASE_TIMEOUT_MS);
+    const request = (method: string, params: Record<string, unknown>) =>
+        page.evaluate(async ({ method, params }) => {
+            const { webbaserProductionHarness: harness } =
+                window as typeof window & { webbaserProductionHarness: ProductionHarness };
+            try {
+                return { ok: true, result: await harness.request(method, params) };
+            } catch (error) {
+                const failure = error as Error & { code?: string };
+                return { ok: false, code: failure.code, message: failure.message };
+            }
+        }, { method, params });
+    const waitForWorker = () => page.waitForFunction(() => (
+        window as typeof window & { webbaserProductionHarnessReady?: boolean }
+    ).webbaserProductionHarnessReady === true);
+
+    const said = "EBhe4sbCirew9B30xD7MbeHSNlmdljRbk_pSgPKXWJQ5";
+    const definition = {
+        $id: said,
+        $schema: "http://json-schema.org/draft-07/schema#",
+        title: "FortWeb fixture contact",
+        type: "object",
+        properties: { name: { type: "string" } },
+        required: ["name"],
+    };
+    const document = JSON.stringify(definition);
+    const summary = { said, title: definition.title };
+    const full = { ...summary, definition };
+    const invalidSchema = JSON.stringify({
+        ...definition,
+        $id: "EPo22M7_dtahQ2qhHdwmgkTbq35FX-Kl-S6Pdii9Zrov",
+        title: "FortWeb fixture invalid",
+        properties: { name: { type: "not-a-JSON-schema-type" } },
+    });
+
+    await page.goto(PRODUCTION_HARNESS_PATH);
+    await waitForWorker();
+    const createVault = async (name: string) => {
+        const created = await request("vaults.create", { name: uniqueName(name), passcode: "" });
+        expect(created.ok).toBe(true);
+        return (created.result?.vault as { id: string }).id;
+    };
+    const vaultId = await createVault("schemas");
+    const otherVaultId = await createVault("other-schemas");
+    expect((await request("vaults.open", { vaultId, passcode: "" })).ok).toBe(true);
+    expect(await request("schemas.list", { vaultId })).toEqual({ ok: true, result: { schemas: [] } });
+    expect(await request("schemas.get", { vaultId, said })).toMatchObject({ ok: false, code: "NOT_FOUND" });
+
+    for (const invalid of [
+        "{",
+        "null",
+        '{"$id":"","type":"object"}',
+        JSON.stringify({ ...definition, title: "Changed under the same digest" }),
+        document.replace('"title":', '"title":"ignored duplicate","title":'),
+        invalidSchema,
+    ]) {
+        expect(await request("schemas.importJson", { vaultId, document: invalid }))
+            .toMatchObject({ ok: false, code: "VALIDATION" });
+    }
+    expect(await request("schemas.list", { vaultId })).toEqual({ ok: true, result: { schemas: [] } });
+
+    const imported = await request("schemas.importJson", { vaultId, document });
+    expect(imported).toEqual({ ok: true, result: { schema: full } });
+    expect(await request("schemas.importJson", { vaultId, document: JSON.stringify(definition, null, 2) }))
+        .toEqual(imported);
+    expect(await request("schemas.list", { vaultId })).toEqual({ ok: true, result: { schemas: [summary] } });
+
+    expect((await request("vaults.close", { vaultId })).ok).toBe(true);
+    expect(await request("schemas.list", { vaultId })).toMatchObject({ ok: false, code: "LOCKED" });
+    await page.reload();
+    await waitForWorker();
+    expect((await request("vaults.open", { vaultId: otherVaultId, passcode: "" })).ok).toBe(true);
+    expect(await request("schemas.list", { vaultId: otherVaultId })).toEqual({ ok: true, result: { schemas: [] } });
+    expect(await request("schemas.get", { vaultId: otherVaultId, said }))
+        .toMatchObject({ ok: false, code: "NOT_FOUND" });
+    expect(await request("schemas.get", { vaultId, said })).toMatchObject({ ok: false, code: "LOCKED" });
+
+    expect((await request("vaults.open", { vaultId, passcode: "" })).ok).toBe(true);
+    expect(await request("schemas.get", { vaultId, said })).toEqual(imported);
+    expect(await request("schemas.list", { vaultId })).toEqual({ ok: true, result: { schemas: [summary] } });
 });

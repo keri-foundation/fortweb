@@ -12,6 +12,7 @@ import {
     zipBasenameForVersion,
 } from './runtime-package-manifest.mjs';
 import { serializeRuntimeRequirements } from './generate-runtime-requirements.mjs';
+import { provenance } from './test-runtime-product.mjs';
 
 test('canonical JSON sorts object keys and retains array order', () => {
     assert.equal(canonicalJson({ z: 1, a: [{ y: 2, x: 1 }] }), '{"a":[{"x":1,"y":2}],"z":1}\n');
@@ -89,4 +90,37 @@ test('package version is a validated producer input rather than a fixed constant
     }
     assert.throws(() => packageVersionFromTag('1.2.3'), /start with/);
     assert.throws(() => packageVersionFromTag('vlatest'), /version/i);
+});
+
+test('manifest rejects provenance wheel entries that do not match manifest.files', () => {
+    const packageProvenance = provenance();
+    const files = [
+        { path: 'app/index.html', bytes: 3, sha256: '1'.repeat(64) },
+        { path: 'contracts/runtime-requirements.json', bytes: 3, sha256: '1'.repeat(64) },
+        ...Object.values(packageProvenance.packages)
+            .filter((entry) => entry.wheel_filename)
+            .map((entry) => ({ path: `wheels/${entry.wheel_filename}`, bytes: 10, sha256: entry.wheel_sha256 })),
+    ].sort((left, right) => Buffer.compare(Buffer.from(left.path), Buffer.from(right.path)));
+    const fortwebCommitSha = packageProvenance.source.fortweb_commit_sha;
+
+    const valid = generateManifest({
+        files,
+        provenance: packageProvenance,
+        fortwebCommitSha,
+        packageVersion: DEFAULT_PACKAGE_VERSION,
+    });
+    assert.equal(valid.package_name, 'fortweb-runtime');
+
+    const badDigest = structuredClone(packageProvenance);
+    badDigest.packages.hio.wheel_sha256 = '2'.repeat(64);
+    assert.throws(
+        () => generateManifest({ files, provenance: badDigest, fortwebCommitSha, packageVersion: DEFAULT_PACKAGE_VERSION }),
+        /Provenance package hio wheel does not match manifest files/,
+    );
+
+    const missingWheel = files.filter((row) => row.path !== `wheels/${packageProvenance.packages.keripy.wheel_filename}`);
+    assert.throws(
+        () => generateManifest({ files: missingWheel, provenance: packageProvenance, fortwebCommitSha, packageVersion: DEFAULT_PACKAGE_VERSION }),
+        /Provenance package keripy wheel does not match manifest files/,
+    );
 });

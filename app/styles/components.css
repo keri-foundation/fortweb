@@ -2551,3 +2551,105 @@
         display: none;
     }
 }
+
+.credential-page,
+.credential-form,
+.credential-fields {
+    display: grid;
+    gap: var(--space-3);
+}
+
+.credential-form fieldset {
+    min-width: 0;
+    padding: var(--space-3);
+    border: 1px solid var(--sys-outline-subtle);
+    border-radius: var(--radius-panel);
+}
+
+.credential-form legend {
+    font-weight: 600;
+}
+
+.credential-form .status-line:empty,
+.credential-page .status-line:empty,
+.credential-page [data-notice]:empty {
+    display: none;
+}
+
+.lk-table-empty-action {
+    display: grid;
+    place-items: center;
+    min-height: 20rem;
+    padding: var(--space-3);
+    border: 1px solid var(--color-border-neutral);
+}
+
+.lk-table-empty-action > div {
+    display: grid;
+    justify-items: stretch;
+    gap: var(--space-4);
+    padding: clamp(1rem, 5vw, 4rem);
+    border: 1px solid var(--color-border-neutral);
+}
+
+.lk-table-empty-action h2 {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-3);
+    margin: 0;
+    font-size: 1.2rem;
+    text-transform: uppercase;
+}
+
+.credential-page .lk-table-header__action {
+    white-space: nowrap;
+}
+
+.credential-page, nav[aria-label="Credentials"] {
+    font-family: var(--font-sans);
+}
+
+[data-endpoint][hidden], [data-provision][hidden] {
+    display: none;
+}
+
+.credential-actions,
+.credential-attention {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+}
+
+.credential-actions {
+    justify-content: flex-end;
+}
+
+.credential-filter {
+    max-width: 16rem;
+}
+
+.credential-form dd {
+    overflow-wrap: anywhere;
+}
+
+.credential-form textarea {
+    width: 100%;
+}
+
+.credential-page [hidden],
+.credential-form [hidden] {
+    display: none;
+}
+
+.lk-dialog:has(.credential-form) {
+    min-width: 0;
+}
+
+.lk-dialog:has(.credential-form) .lk-dialog__container {
+    max-height: min(90dvh, calc(100dvh - 32px));
+}
+
+.credential-form {
+    padding-bottom: var(--space-3);
+}

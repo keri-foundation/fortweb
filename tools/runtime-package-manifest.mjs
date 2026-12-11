@@ -235,19 +235,178 @@ export function validateManifest(manifest, packageVersion) {
         throw new Error('Manifest FortWeb commit does not match provenance source.');
     }
     validateProvenance(manifest.provenance);
+    const filesByPath = new Map(manifest.files.map((row) => [row.path, row]));
+    for (const [name, entry] of Object.entries(manifest.provenance.packages)) {
+        if (!Object.hasOwn(entry, 'wheel_filename')) {
+            continue;
+        }
+        const wheelPath = `wheels/${entry.wheel_filename}`;
+        const fileRow = filesByPath.get(wheelPath);
+        if (!fileRow || fileRow.sha256 !== entry.wheel_sha256) {
+            throw new Error(`Provenance package ${name} wheel does not match manifest files: ${wheelPath}.`);
+        }
+    }
     return manifest;
 }
 
-const PACKAGE_KEYS = {
-    hio: ['commit', 'version', 'wheel_filename', 'wheel_sha256'],
-    keripy: ['commit', 'version', 'wheel_filename', 'wheel_sha256'],
-    msgpack: ['source_sha256', 'version', 'wheel_filename', 'wheel_sha256'],
-    cbor2: ['cargo_acquisition_sha256', 'cargo_lock_sha256', 'source_sha256', 'version', 'wheel_filename', 'wheel_sha256'],
-    blake3: ['cargo_acquisition_sha256', 'final_cargo_lock_sha256', 'lock_patch_sha256', 'original_cargo_lock_sha256', 'source_patch_sha256', 'source_sha256', 'version', 'wheel_filename', 'wheel_sha256'],
-    cryptography: ['cargo_acquisition_sha256', 'cargo_lock_sha256', 'source_sha256', 'version', 'wheel_filename', 'wheel_sha256'],
-    openssl: ['source_sha256', 'version'],
-    pysodium: ['conversion_patch_sha256', 'libsodium_source_sha256', 'libsodium_version', 'source_archive_sha256', 'source_commit', 'source_project', 'version', 'wheel_filename', 'wheel_sha256'],
-};
+const REQUIRED_PROVENANCE_PACKAGES = ['hio', 'keripy', 'pysodium'];
+const PACKAGE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const WHEEL_FILENAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._+-]*\.whl$/;
+const PACKAGE_COMMIT_KEYS = new Set(['commit', 'source_commit', 'base_commit', 'git_head', 'git_tree']);
+const TOP_LEVEL_SOURCE_IDENTITY_KEYS = new Set(['commit', 'source_commit', 'source_sha256', 'source_archive_sha256']);
+const ALLOWED_PACKAGE_STATIC_KEYS = new Set([
+    'version',
+    'wheel_filename',
+    'wheel_sha256',
+    'commit',
+    'source_commit',
+    'base_commit',
+    'git_head',
+    'git_tree',
+    'source_project',
+    'libsodium_version',
+    'origin',
+]);
+const ALLOWED_ORIGIN_STATIC_KEYS = new Set([
+    'kind',
+    'commit',
+    'source_commit',
+    'base_commit',
+    'git_head',
+    'git_tree',
+    'artifact_id',
+    'workflow_run_id',
+    'repository',
+    'project',
+    'release',
+    'version',
+    'package',
+    'source',
+    'toolchain',
+]);
+const ORIGIN_SOURCE_IDENTITY_KEYS = new Set([
+    'commit',
+    'source_commit',
+    'base_commit',
+    'git_head',
+    'artifact_sha256',
+    'source_patch_sha256',
+    'source_sha256',
+    'source_archive_sha256',
+]);
+
+function validateWheelFilename(value, label) {
+    if (
+        typeof value !== 'string'
+        || value.includes('/')
+        || value.includes('\\')
+        || value.includes('%')
+        || !WHEEL_FILENAME_PATTERN.test(value)
+    ) {
+        throw new Error(`${label} must be a valid .whl filename.`);
+    }
+}
+
+function validatePackageOrigin(origin, packageName) {
+    if (!origin || typeof origin !== 'object' || Array.isArray(origin)) {
+        throw new Error(`Provenance package ${packageName} origin must be an object.`);
+    }
+    requireNonEmptyString(origin.kind, `Provenance package ${packageName} origin kind`);
+    let hasIdentity = false;
+    for (const [key, value] of Object.entries(origin)) {
+        const isDigestKey = /^[a-z][a-z0-9_]*_sha256$/.test(key);
+        if (!ALLOWED_ORIGIN_STATIC_KEYS.has(key) && !isDigestKey) {
+            throw new Error(`Provenance package ${packageName} origin has an unexpected field: ${key}.`);
+        }
+        if (isDigestKey) {
+            requireDigest(value, `Provenance package ${packageName} origin ${key}`);
+            hasIdentity = true;
+            continue;
+        }
+        if (PACKAGE_COMMIT_KEYS.has(key)) {
+            requireCommit(value, `Provenance package ${packageName} origin ${key}`);
+            if (ORIGIN_SOURCE_IDENTITY_KEYS.has(key)) {
+                hasIdentity = true;
+            }
+            continue;
+        }
+        if (key === 'artifact_id' || key === 'workflow_run_id') {
+            if (!Number.isSafeInteger(value) || value <= 0) {
+                throw new Error(`Provenance package ${packageName} origin ${key} must be a positive safe integer.`);
+            }
+            continue;
+        }
+        requireNonEmptyString(value, `Provenance package ${packageName} origin ${key}`);
+    }
+    if (!hasIdentity) {
+        throw new Error(`Provenance package ${packageName} origin must include a source identity.`);
+    }
+}
+
+function validateProvenancePackages(packages) {
+    if (!packages || typeof packages !== 'object' || Array.isArray(packages)) {
+        throw new Error('Provenance packages must be an object.');
+    }
+    const packageNames = Object.keys(packages);
+    if (packageNames.length === 0) {
+        throw new Error('Provenance packages must not be empty.');
+    }
+    for (const required of REQUIRED_PROVENANCE_PACKAGES) {
+        if (!Object.hasOwn(packages, required)) {
+            throw new Error(`Provenance packages is missing required core package: ${required}.`);
+        }
+    }
+    const seenWheelFilenames = new Set();
+    for (const [name, entry] of Object.entries(packages)) {
+        if (!PACKAGE_NAME_PATTERN.test(name)) {
+            throw new Error(`Provenance package name is invalid: ${name}.`);
+        }
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+            throw new Error(`Provenance package ${name} must be an object.`);
+        }
+        requireNonEmptyString(entry.version, `Provenance package ${name} version`);
+        let hasTopLevelSourceIdentity = false;
+        let hasOrigin = false;
+        for (const [key, value] of Object.entries(entry)) {
+            const isDigestKey = /^[a-z][a-z0-9_]*_sha256$/.test(key);
+            if (!ALLOWED_PACKAGE_STATIC_KEYS.has(key) && !isDigestKey) {
+                throw new Error(`Provenance package ${name} has an unexpected field: ${key}.`);
+            }
+            if (key === 'origin') {
+                validatePackageOrigin(value, name);
+                hasOrigin = true;
+                continue;
+            }
+            requireNonEmptyString(value, `Provenance package ${name} ${key}`);
+            if (isDigestKey) {
+                requireDigest(value, `Provenance package ${name} ${key}`);
+            }
+            if (PACKAGE_COMMIT_KEYS.has(key)) {
+                requireCommit(value, `Provenance package ${name} ${key}`);
+            }
+            if (key === 'wheel_filename') {
+                validateWheelFilename(value, `Provenance package ${name} wheel_filename`);
+            }
+            if (TOP_LEVEL_SOURCE_IDENTITY_KEYS.has(key)) {
+                hasTopLevelSourceIdentity = true;
+            }
+        }
+        const hasWheelFilename = Object.hasOwn(entry, 'wheel_filename');
+        const hasWheelSha256 = Object.hasOwn(entry, 'wheel_sha256');
+        if (hasWheelFilename !== hasWheelSha256) {
+            throw new Error(`Provenance package ${name} must provide both wheel_filename and wheel_sha256.`);
+        }
+        if (hasWheelFilename) {
+            if (seenWheelFilenames.has(entry.wheel_filename)) {
+                throw new Error(`Duplicate wheel_filename in provenance packages: ${entry.wheel_filename}.`);
+            }
+            seenWheelFilenames.add(entry.wheel_filename);
+        }
+        if (!hasTopLevelSourceIdentity && !hasOrigin) {
+            throw new Error(`Provenance package ${name} must declare a source identity.`);
+        }
+    }
+}
 
 export function validateProvenance(provenance) {
     requireExactKeys(provenance, ['schema', 'source', 'runtime', 'toolchain', 'packages', 'packaging', 'consumers'], 'Provenance');
@@ -287,18 +446,7 @@ export function validateProvenance(provenance) {
     if (!Number.isSafeInteger(provenance.toolchain.node_bytes) || provenance.toolchain.node_bytes <= 0) {
         throw new Error('Provenance toolchain node_bytes must be a positive safe integer.');
     }
-    requireExactKeys(provenance.packages, Object.keys(PACKAGE_KEYS), 'Provenance packages');
-    for (const [name, keys] of Object.entries(PACKAGE_KEYS)) {
-        const expectedKeys = name === 'keripy' && Object.hasOwn(provenance.packages[name], 'metadata_patch_sha256')
-            ? [...keys, 'metadata_patch_sha256']
-            : keys;
-        requireExactKeys(provenance.packages[name], expectedKeys, `Provenance package ${name}`);
-        for (const [key, value] of Object.entries(provenance.packages[name])) {
-            if (key.endsWith('_sha256')) requireDigest(value, `Provenance package ${name} ${key}`);
-            if (key === 'commit' || key === 'source_commit') requireCommit(value, `Provenance package ${name} ${key}`);
-            if (typeof value !== 'string') throw new Error(`Provenance package ${name} ${key} must be a string.`);
-        }
-    }
+    validateProvenancePackages(provenance.packages);
     requireExactKeys(provenance.packaging, ['profile', 'package_inputs_sha256', 'source_files'], 'Provenance packaging');
     if (provenance.packaging.profile !== 'fortweb.deterministic-zip.v1') {
         throw new Error('Unexpected packaging profile.');
