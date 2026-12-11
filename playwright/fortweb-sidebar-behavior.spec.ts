@@ -77,10 +77,27 @@ test.describe('FortWeb sidebar behavior', () => {
         await page.goto('/fortweb/app/index.html#/_fixtures/identifiers/populated');
         const navigation = page.getByRole('navigation', { name: 'Vault navigation' });
         await expect(navigation).not.toBeVisible();
-        await page.getByRole('button', { name: 'Open navigation' }).click();
+        const header = page.getByRole('banner');
+        const toggle = header.getByRole('button', { name: 'Open navigation' });
+        await toggle.click();
         await expect(navigation).toBeVisible();
         await expect(navigation.getByRole('link', { name: 'KERI Foundation', exact: true })).toBeVisible();
-        await page.getByRole('button', { name: 'Close navigation' }).click();
+        await expect(header.getByRole('button', { name: 'Close navigation' })).toHaveAttribute('aria-expanded', 'true');
+
+        await page.locator('[data-action="close-nav"]').click();
+        await expect(navigation).not.toBeVisible();
+        await toggle.click();
+        await header.getByRole('link', { name: 'FortWeb' }).focus();
+        await page.keyboard.press('Escape');
+        await expect(navigation).not.toBeVisible();
+        await expect(toggle).toBeFocused();
+
+        await toggle.click();
+        await page.setViewportSize({ width: 1280, height: 998 });
+        await expect(navigation).toBeVisible();
+        await expect(header.locator('[data-action="toggle-nav"]')).toBeHidden();
+        await page.setViewportSize({ width: 868, height: 998 });
+        await expect(toggle).toHaveAttribute('aria-expanded', 'false');
         await expect(navigation).not.toBeVisible();
     });
 

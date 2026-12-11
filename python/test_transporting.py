@@ -5,6 +5,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 
 MODULE_PATH = Path(__file__).resolve().parent.parent / "app/runtime/transporting.py"
@@ -79,6 +80,41 @@ class WalletServiceTrafficTest(unittest.IsolatedAsyncioTestCase):
             Object=types.SimpleNamespace(new=types.SimpleNamespace),
             fetch=fetch,
         )
+
+    async def test_sync_sends_inception_once_and_rebuilds_only_missing_events(self):
+        inception = b"inception-with-receipts"
+        stored = {inception: types.SimpleNamespace(sn=0, ked={})}
+        hab = types.SimpleNamespace(
+            pre="controller",
+            kever=types.SimpleNamespace(sn=0),
+            db=types.SimpleNamespace(clonePreIter=lambda *, pre: iter(stored)),
+            msgOwnEvent=Mock(return_value=b"missing-event"),
+        )
+        state = {}
+        self.transporting.vaulting.require_open_state = lambda: state
+        self.transporting.vaulting.load_modules = lambda: {
+            "serdering": types.SimpleNamespace(SerderKERI=lambda *, raw: stored[raw]),
+        }
+        sent = []
+
+        async def send(url, msg, **kwargs):
+            sent.append(msg)
+
+        self.transporting.send_kf_event = send
+        for _ in range(2):
+            await self.transporting._ensure_surface_keystate(
+                hab, surface_name="account", surface_url="https://account.example"
+            )
+        self.assertEqual(sent, [inception])
+
+        rotation = b"rotation-with-receipts"
+        stored[rotation] = types.SimpleNamespace(sn=2, ked={})
+        hab.kever.sn = 2
+        await self.transporting._ensure_surface_keystate(
+            hab, surface_name="account", surface_url="https://account.example"
+        )
+        self.assertEqual(sent, [inception, b"missing-event", rotation])
+        hab.msgOwnEvent.assert_called_once_with(sn=1)
 
     async def test_https_wallet_data_uses_fetch_without_redirects_or_proxy_downgrade(self):
         for url in ("https://boot.example/bootstrap/config", "https://witness.example/",
