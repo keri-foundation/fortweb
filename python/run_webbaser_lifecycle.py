@@ -97,8 +97,17 @@ class _HarnessStorage:
             raise TypeError(f"Worker storage requires string values, got {type(value)}")
         self._handle.set(key, value)
 
+    def values(self):
+        return list(self._handle.values())
+
+    def clear(self):
+        self._handle.clear()
+
     async def sync(self):
         await self._handle.sync()
+
+    async def close(self):
+        await self._handle.close()
 
 
 async def _open_worker_storage(namespace):
@@ -352,7 +361,7 @@ async def _webkeeper_absent(fixture):
     await keeper.aclose(clear=True)
 
 
-async def _open_habery(name, *, clear=False):
+async def _open_habery(name, *, clear=False, bran=None):
     habbing = importlib.import_module("keri.app.habbing")
     webkeeping = importlib.import_module("keri.app.webkeeping")
     webbasing = importlib.import_module("keri.db.webbasing")
@@ -367,6 +376,7 @@ async def _open_habery(name, *, clear=False):
         cf=vaulting.NullConfiger(),
         temp=False,
         salt=ROOT_SALT,
+        bran=bran,
     )
     return habbing, hby
 
@@ -666,6 +676,109 @@ async def _habery_create(name):
     _check_habery(hby, fixture, "same-worker-reopen")
     await vaulting.close_habery(hby, clear=False)
     return fixture
+
+
+async def _check_legacy_vault_preserved(name):
+    passcode = "test-vault-passcode"
+    bran = "8ICVkQbrNkBjS8ovn6eAyA"  # Original FortWeb KDF for this passcode.
+    plain_name = f"{name}-plain"
+    _, hby = await _open_habery(name, clear=True, bran=bran)
+    fixture = _capture_habery(hby, name, hby.makeHab(name="legacy").name)
+    await vaulting.close_habery(hby)
+    _, plain_hby = await _open_habery(plain_name, clear=True)
+    plain_fixture = _capture_habery(plain_hby, plain_name, plain_hby.makeHab(name="legacy-plain").name)
+    await vaulting.close_habery(plain_hby)
+
+    kdf = {"algorithm": "argon2id13", "salt": "NHCtv3Actrddf8jC",
+           "opslimit": 2, "memlimit": 67108864, "outlen": 16}
+    original = json.dumps(
+        {"id": name, "storageName": name, "encrypted": True, "rootSalt": ROOT_SALT, "passcodeKdf": kdf}
+    ).encode()
+    plain_original = json.dumps(
+        {"id": plain_name, "storageName": plain_name, "encrypted": False, "rootSalt": ROOT_SALT, "passcodeKdf": kdf}
+    ).encode()
+    legacy_registry_name = f"{name}-legacy-registry"
+    webdbing = importlib.import_module("keri.db.webdbing")
+
+    async def open_legacy_db():
+        db = await webdbing.WebDBer.open(
+            name=legacy_registry_name, stores=["vaults."], storageOpener=_open_worker_storage, versioned=False
+        )
+        return db, db.env.open_db("vaults.")
+
+    config = dict(vaulting._CONFIG)
+    vaulting._CONFIG.update(
+        load_modules=lambda: {
+            "webdbing": webdbing,
+            "webkeeping": importlib.import_module("keri.app.webkeeping"),
+            "webbasing": importlib.import_module("keri.db.webbasing"),
+            "habbing": importlib.import_module("keri.app.habbing"),
+            "organizing": importlib.import_module("keri.app.organizing"),
+            "kering": importlib.import_module("keri.kering"),
+        },
+        ensure_runtime_packages=_ensure_packages, storage_opener=_open_worker_storage,
+        wallet_storage_prefix="fortweb-vault-",
+        registry_name=f"{name}-registry-v2",
+        legacy_registry_name=legacy_registry_name, legacy_registry_store="vaults.",
+        default_settings={"storageBackend": "Browser IndexedDB via WebBaser and WebKeeper"},
+        kf_state_subdb="kfst.",
+    )
+    created_v2 = None
+    try:
+        db, store = await open_legacy_db()
+        try:
+            db.setVal(store, name.encode(), original)
+            db.setVal(store, plain_name.encode(), plain_original)
+            await db.flush()
+        finally:
+            handle = store.handle
+            db.close(clear=False)
+            await handle.close()
+
+        created_v2 = (await vaulting.dispatch("vaults.create", {"name": f"{name}-v2", "passcode": passcode}))["vault"]
+        listed = {item["id"] for item in (await vaulting.dispatch("vaults.list", {}))["vaults"]}
+        _require({name, plain_name, created_v2["id"]} <= listed, "Vaults missing from merged vaults.list")
+        try:
+            await vaulting.dispatch("vaults.open", {"vaultId": name, "passcode": passcode})
+        except vaulting.RuntimeFault as exc:
+            _require(exc.code == "LEGACY_VAULT", f"Unexpected legacy vault error: {exc}")
+        else:
+            raise AssertionError("Opened a legacy encrypted vault")
+
+        db, store = await open_legacy_db()
+        try:
+            _require(dict(store.items) == {name.encode(): original, plain_name.encode(): plain_original},
+                     "New build modified legacy registry records")
+        finally:
+            handle = store.handle
+            db.close(clear=False)
+            await handle.close()
+
+        await vaulting.dispatch("vaults.open", {"vaultId": plain_name, "passcode": ""})
+        _check_habery(vaulting._STATE["hby"], plain_fixture, "legacy-plain-vault-preserved")
+        await vaulting.dispatch("vaults.close", {"vaultId": plain_name})
+        await vaulting.dispatch("vaults.open", {"vaultId": created_v2["id"], "passcode": passcode})
+        await vaulting.close_state(clear=True)
+    finally:
+        await vaulting.close_state(clear=False)
+        async with vaulting._open_registry() as storage:
+            storage.clear()
+            await storage.sync()
+        db, store = await open_legacy_db()
+        try:
+            db.clear()
+            await db.flush()
+        finally:
+            handle = store.handle
+            db.close(clear=False)
+            await handle.close()
+        vaulting._CONFIG.clear()
+        vaulting._CONFIG.update(config)
+    _, hby = await _open_habery(name, bran=bran)
+    _check_habery(hby, fixture, "legacy-vault-preserved")
+    await vaulting.close_habery(hby, clear=True)
+    _, plain_hby = await _open_habery(plain_name)
+    await vaulting.close_habery(plain_hby, clear=True)
 
 
 async def _habery_recover(fixture, *, clear):
@@ -1112,6 +1225,7 @@ async def _oobi_absent(fixture):
 
 async def _create(names):
     await _check_partial_close_retry()
+    await _check_legacy_vault_preserved(names["habery"] + "-legacy")
     _check_witness_receipt_ingestion()
     await _check_witness_receipt_aggregation()
     fixtures = {

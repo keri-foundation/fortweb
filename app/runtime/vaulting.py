@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import asynccontextmanager
 import json
 import re
+import secrets
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlparse
 
@@ -29,7 +31,6 @@ class RuntimeFault(Exception):
 
 _CONFIG: dict = {}
 _STATE = None
-_REGISTRY = None
 _MAX_SCHEMA_BYTES = 256 * 1024
 
 
@@ -41,9 +42,8 @@ def configure_runtime(
     storage_opener,
     wallet_storage_prefix: str,
     registry_name: str,
-    registry_store: str,
-    legacy_root_salt: str,
-    passcode_kdf_defaults: dict,
+    legacy_registry_name: str,
+    legacy_registry_store: str,
     default_settings: dict,
     kf_state_subdb: str,
 ):
@@ -55,9 +55,8 @@ def configure_runtime(
         storage_opener=storage_opener,
         wallet_storage_prefix=wallet_storage_prefix,
         registry_name=registry_name,
-        registry_store=registry_store,
-        legacy_root_salt=legacy_root_salt,
-        passcode_kdf_defaults=dict(passcode_kdf_defaults),
+        legacy_registry_name=legacy_registry_name,
+        legacy_registry_store=legacy_registry_store,
         default_settings=dict(default_settings),
         kf_state_subdb=kf_state_subdb,
     )
@@ -87,10 +86,6 @@ def _storage_name_for(vault_id: str):
     return f"{_CONFIG['wallet_storage_prefix']}{vault_id}"
 
 
-def _generate_root_salt():
-    return load_modules()["signing"].Salter().qb64
-
-
 def dg_key(pre, dig):
     if hasattr(pre, "encode"):
         pre = pre.encode("utf-8")
@@ -99,88 +94,21 @@ def dg_key(pre, dig):
     return b"%s.%s" % (pre, dig)
 
 
-def _coerce_int(value, default):
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return default
-
-
-def _normalize_passcode_kdf(raw_value=None):
-    defaults = _CONFIG["passcode_kdf_defaults"]
-    raw_value = raw_value if isinstance(raw_value, dict) else {}
-    return {
-        "algorithm": str(raw_value.get("algorithm") or defaults["algorithm"]),
-        "salt": str(raw_value.get("salt") or defaults["salt"]),
-        "opslimit": _coerce_int(raw_value.get("opslimit"), defaults["opslimit"]),
-        "memlimit": _coerce_int(raw_value.get("memlimit"), defaults["memlimit"]),
-        "outlen": _coerce_int(raw_value.get("outlen"), defaults["outlen"]),
-    }
-
-
-def _vault_record(
-    *,
-    vault_id: str,
-    alias: str,
-    encrypted: bool,
-    root_salt: str,
-    passcode_kdf: dict | None = None,
-    created_at: str | None = None,
-):
-    return {
-        "id": vault_id,
-        "alias": alias,
-        "storageName": _storage_name_for(vault_id),
-        "description": "Browser-safe KERI vault backed by IndexedDB and a PyScript worker.",
-        "runtimeMode": "pyodide-worker",
-        "encrypted": bool(encrypted),
-        "otpConfigured": False,
-        "createdAt": created_at or now_iso(),
-        "rootSalt": root_salt,
-        "passcodeKdf": _normalize_passcode_kdf(passcode_kdf),
-    }
-
-
-def _registry_payload(record, existing=None):
-    payload = dict(existing) if isinstance(existing, dict) else {}
-    payload.update(
-        {
-            "id": record["id"],
-            "alias": record["alias"],
-            "storageName": record["storageName"],
-            "description": record["description"],
-            "runtimeMode": record["runtimeMode"],
-            "encrypted": record["encrypted"],
-            "otpConfigured": record["otpConfigured"],
-            "createdAt": record["createdAt"],
-            "rootSalt": record["rootSalt"],
-            "passcodeKdf": record["passcodeKdf"],
-        }
-    )
-    return payload
-
-
 def _coerce_vault_record(record):
     vault_id = str(record.get("id") or "").strip()
-    alias = str(record.get("alias") or "").strip() or vault_id
     encrypted = bool(record.get("encrypted", False))
-    created_at = str(record.get("createdAt") or "").strip() or now_iso()
-    root_salt = str(record.get("rootSalt") or "").strip() or _CONFIG["legacy_root_salt"]
-    coerced = _vault_record(
-        vault_id=vault_id,
-        alias=alias,
-        encrypted=encrypted,
-        root_salt=root_salt,
-        passcode_kdf=record.get("passcodeKdf"),
-        created_at=created_at,
-    )
-    coerced["description"] = str(record.get("description") or coerced["description"])
-    coerced["runtimeMode"] = str(record.get("runtimeMode") or coerced["runtimeMode"])
-    coerced["otpConfigured"] = bool(record.get("otpConfigured", record.get("hasOtp", False)))
-    storage_name = str(record.get("storageName") or "").strip()
-    if storage_name:
-        coerced["storageName"] = storage_name
-    return coerced
+    raw_kdf = record.get("passcodeKdf")
+    return {
+        "id": vault_id,
+        "alias": str(record.get("alias") or "").strip() or vault_id,
+        "storageName": str(record.get("storageName") or "").strip() or _storage_name_for(vault_id),
+        "description": str(record.get("description") or "Browser-safe KERI vault backed by IndexedDB and a PyScript worker."),
+        "runtimeMode": str(record.get("runtimeMode") or "pyodide-worker"),
+        "encrypted": encrypted,
+        "otpConfigured": bool(record.get("otpConfigured", record.get("hasOtp", False))),
+        "createdAt": str(record.get("createdAt") or "").strip() or now_iso(),
+        "passcodeKdf": dict(raw_kdf) if isinstance(raw_kdf, dict) else {},
+    }
 
 
 def _vault_view(record):
@@ -197,93 +125,80 @@ def _vault_view(record):
     }
 
 
-def _json_bytes(value):
-    return json.dumps(value, separators=(",", ":"), sort_keys=True).encode("utf-8")
-
-
 def _json_from_bytes(raw_value):
     if raw_value is None:
         return None
     return json.loads(raw_value.decode("utf-8"))
 
 
-def _registry_records(registry):
-    records = []
-    for raw_key, raw_value in registry["store"].items.items():
-        raw_record = _json_from_bytes(raw_value)
-        if raw_record is None:
+@asynccontextmanager
+async def _open_registry():
+    await _ensure_runtime_packages()
+    storage = await _CONFIG["storage_opener"](_CONFIG["registry_name"])
+    try:
+        yield storage
+    finally:
+        if hasattr(storage, "close"):
+            await storage.close()
+
+
+async def _read_legacy_records():
+    legacy_name = _CONFIG.get("legacy_registry_name")
+    if not legacy_name:
+        return {}
+    await _ensure_runtime_packages()
+    modules = load_modules()
+    db = await modules["webdbing"].WebDBer.open(
+        name=legacy_name,
+        stores=[_CONFIG["legacy_registry_store"]],
+        storageOpener=_CONFIG["storage_opener"],
+        versioned=False,
+    )
+    store = db.env.open_db(_CONFIG["legacy_registry_store"])
+    handle = getattr(store, "handle", None)
+    try:
+        records = {}
+        for raw_value in store.items.values():
+            raw = _json_from_bytes(raw_value)
+            if not isinstance(raw, dict):
+                continue
+            vault_id = str(raw.get("id") or "").strip()
+            if vault_id:
+                records[vault_id] = raw
+        return records
+    finally:
+        db.close(clear=False)
+        if hasattr(handle, "close"):
+            await handle.close()
+
+
+def _all_vault_records(storage, legacy_raw):
+    by_id = {vault_id: _coerce_vault_record(raw) for vault_id, raw in legacy_raw.items()}
+    for raw_value in storage.values():
+        raw = json.loads(raw_value) if isinstance(raw_value, str) else None
+        if not isinstance(raw, dict):
             continue
-        record = _coerce_vault_record(raw_record)
-        if not record["id"]:
-            continue
-        migrated = _registry_payload(record, existing=raw_record)
-        if migrated != raw_record:
-            registry["db"].setVal(registry["store"], raw_key, _json_bytes(migrated))
-        records.append(record)
+        record = _coerce_vault_record(raw)
+        if record["id"]:
+            by_id[record["id"]] = record
+    records = list(by_id.values())
     records.sort(key=lambda item: (_sort_key(item["alias"]), item["id"]))
     return records
 
 
-def _registry_record_by_id(registry, vault_id: str):
-    raw_key = vault_id.encode("utf-8")
-    raw_value = registry["db"].getVal(registry["store"], raw_key)
-    record = _json_from_bytes(raw_value)
-    if record is None:
-        return None
-
-    coerced = _coerce_vault_record(record)
-    migrated = _registry_payload(coerced, existing=record)
-    if migrated != record:
-        registry["db"].setVal(registry["store"], raw_key, _json_bytes(migrated))
-    return coerced
-
-
-def _registry_record_by_alias(registry, alias: str):
-    target = _sort_key(alias)
-    for record in _registry_records(registry):
-        if _sort_key(record["alias"]) == target:
-            return record
-    return None
-
-
-def _set_registry_record(registry, record):
-    registry["db"].setVal(
-        registry["store"],
-        record["id"].encode("utf-8"),
-        _json_bytes(_registry_payload(_coerce_vault_record(record))),
-    )
-
-
-async def ensure_registry():
-    global _REGISTRY
-
-    if _REGISTRY is not None:
-        return _REGISTRY
-
-    await _ensure_runtime_packages()
-    modules = load_modules()
-    db = await modules["webdbing"].WebDBer.open(
-        name=_CONFIG["registry_name"],
-        stores=[_CONFIG["registry_store"]],
-        storageOpener=_CONFIG["storage_opener"],
-    )
-    store = db.env.open_db(_CONFIG["registry_store"])
-    _REGISTRY = {"db": db, "store": store}
-    return _REGISTRY
-
-
-def _format_bran(passcode: str):
-    return passcode.replace("-", "")
-
-
-def _stretch_password_to_bran(password: str, passcode_kdf: dict):
+def _prepare_bran(passcode, passcode_kdf):
     import pysodium
 
-    fixed_salt = str(passcode_kdf["salt"]).encode("utf-8")
+    password = str(passcode or "").strip().replace("-", "")
+    if not password:
+        raise RuntimeFault("VALIDATION", "Passcode must include a character other than a separator.")
+    salt = base64.b64decode(passcode_kdf["saltB64"], validate=True)
+    if passcode_kdf["algorithm"] != "argon2id13" or len(salt) != 16:
+        raise ValueError("Invalid vault passcode parameters.")
     stretched = pysodium.crypto_pwhash(
         outlen=passcode_kdf["outlen"],
         passwd=password,
-        salt=fixed_salt,
+        salt=salt,
         opslimit=passcode_kdf["opslimit"],
         memlimit=passcode_kdf["memlimit"],
         alg=pysodium.crypto_pwhash_ALG_ARGON2ID13,
@@ -291,24 +206,15 @@ def _stretch_password_to_bran(password: str, passcode_kdf: dict):
     return base64.urlsafe_b64encode(stretched).decode("utf-8").rstrip("=")
 
 
-def _prepare_bran(passcode, passcode_kdf=None):
-    password = _format_bran(str(passcode or "").strip())
-    if not password:
-        return ""
-    return _stretch_password_to_bran(password, _normalize_passcode_kdf(passcode_kdf))
-
-
 def _vault_id_for_alias(alias: str, existing_ids: set[str]):
     base = re.sub(r"[^a-z0-9]+", "-", alias.lower()).strip("-") or "vault"
-    candidate = base
-    counter = 2
+    candidate = f"{base}-{secrets.token_hex(6)}"
     while candidate in existing_ids:
-        candidate = f"{base}-{counter}"
-        counter += 1
+        candidate = f"{base}-{secrets.token_hex(6)}"
     return candidate
 
 
-async def _build_vault_state(record, *, bran: str = "", storage_opener=None):
+async def _build_vault_state(record, *, bran: str = "", creating=False, storage_opener=None):
     await _ensure_runtime_packages()
     modules = load_modules()
     keeper = modules["webkeeping"].WebKeeper(name=record["storageName"])
@@ -321,6 +227,8 @@ async def _build_vault_state(record, *, bran: str = "", storage_opener=None):
     cf = NullConfiger()
     try:
         await keeper.reopen(storageOpener=opener)
+        if record.get("encrypted") and not creating and not keeper.gbls.get("aeid"):
+            raise RuntimeFault("AUTH_FAILED", "Encrypted vault key store is missing its encryption identifier.")
         await baser.reopen(storageOpener=opener)
         hby = modules["habbing"].Habery(
             name=record["storageName"],
@@ -328,7 +236,6 @@ async def _build_vault_state(record, *, bran: str = "", storage_opener=None):
             db=baser,
             cf=cf,
             temp=False,
-            salt=record["rootSalt"],
             bran=bran or None,
         )
         if getattr(hby, "kvy", None) is not None:
@@ -340,7 +247,7 @@ async def _build_vault_state(record, *, bran: str = "", storage_opener=None):
     except BaseException as error:
         for store in (baser, keeper):
             try:
-                await store.aclose(clear=False)
+                await store.aclose(clear=creating)
             except BaseException as close_error:
                 error.add_note(f"{type(store).__name__} cleanup failed: {close_error!r}")
         cf.close()
@@ -389,14 +296,12 @@ async def open_vault_state(record, *, passcode=None, bran: str | None = None):
     await close_state(clear=False)
 
     derived_bran = bran or ""
-    if record.get("encrypted"):
-        if not derived_bran and not str(passcode or "").strip():
-            raise RuntimeFault("VALIDATION", "Passcode is required to open this vault.")
-        if not derived_bran:
-            derived_bran = _prepare_bran(passcode, record.get("passcodeKdf"))
-
     modules = load_modules()
     try:
+        if record.get("encrypted") and not derived_bran:
+            if not str(passcode or "").strip():
+                raise RuntimeFault("VALIDATION", "Passcode is required to open this vault.")
+            derived_bran = _prepare_bran(passcode, record["passcodeKdf"])
         _STATE = await _build_vault_state(record, bran=derived_bran)
     except modules["kering"].AuthError as exc:
         raise RuntimeFault("AUTH_FAILED", str(exc) or "Passcode incorrect for this vault.") from exc
@@ -918,41 +823,69 @@ async def _dispatch_schema(method, params, state):
 
 async def dispatch(method: str, params: dict):
     if method == "vaults.list":
-        registry = await ensure_registry()
-        return {"vaults": [_vault_view(record) for record in _registry_records(registry)]}
+        legacy_raw = await _read_legacy_records()
+        async with _open_registry() as storage:
+            records = _all_vault_records(storage, legacy_raw)
+        return {"vaults": [_vault_view(record) for record in records]}
 
     if method == "vaults.create":
-        registry = await ensure_registry()
         alias = require_text(params.get("name"), field="Vault name")
-
-        if _registry_record_by_alias(registry, alias) is not None:
-            raise RuntimeFault("CONFLICT", f"Vault '{alias}' already exists.")
-
-        vault_id = _vault_id_for_alias(alias, {record["id"] for record in _registry_records(registry)})
         passcode = str(params.get("passcode") or "")
-        encrypted = bool(passcode.strip())
-        record = _vault_record(
-            vault_id=vault_id,
-            alias=alias,
-            encrypted=encrypted,
-            root_salt=_generate_root_salt(),
-            passcode_kdf=_normalize_passcode_kdf(),
-        )
-        bran = _prepare_bran(passcode, record["passcodeKdf"]) if encrypted else ""
+        encrypted = bool(passcode)
+        legacy_raw = await _read_legacy_records()
+        async with _open_registry() as storage:
+            existing = _all_vault_records(storage, legacy_raw)
+            if any(_sort_key(record["alias"]) == _sort_key(alias) for record in existing):
+                raise RuntimeFault("CONFLICT", f"Vault '{alias}' already exists.")
 
-        temp_state = await _build_vault_state(record, bran=bran)
-        await close_habery(temp_state["hby"], clear=False)
+            vault_id = _vault_id_for_alias(alias, {record["id"] for record in existing})
+            record = {
+                "id": vault_id,
+                "alias": alias,
+                # An interrupted create must not reuse a partially written keeper.
+                "storageName": _storage_name_for(secrets.token_hex(16)),
+                "encrypted": encrypted,
+                "createdAt": now_iso(),
+            }
+            bran = ""
+            if encrypted:
+                record["passcodeKdf"] = {
+                    "algorithm": "argon2id13",
+                    "saltB64": base64.b64encode(secrets.token_bytes(16)).decode("ascii"),
+                    "opslimit": 2,
+                    "memlimit": 67_108_864,
+                    "outlen": 16,
+                }
+                bran = _prepare_bran(passcode, record["passcodeKdf"])
 
-        _set_registry_record(registry, record)
-        await registry["db"].flush()
-        return {"vault": _vault_view(record)}
+            temp_state = await _build_vault_state(record, bran=bran, creating=True)
+            await close_habery(temp_state["hby"], clear=False)
+
+            storage[record["id"]] = json.dumps(record, separators=(",", ":"), sort_keys=True)
+            await storage.sync()
+            return {"vault": _vault_view(_coerce_vault_record(record))}
 
     if method == "vaults.open":
-        registry = await ensure_registry()
         vault_id = _require_vault_id(params)
-        record = _registry_record_by_id(registry, vault_id)
-        if record is None:
+        async with _open_registry() as storage:
+            raw_v2 = storage.get(vault_id)
+        from_legacy = False
+        if isinstance(raw_v2, str):
+            raw = json.loads(raw_v2)
+            if not isinstance(raw, dict):
+                raw = None
+        else:
+            from_legacy = True
+            raw = (await _read_legacy_records()).get(vault_id)
+        if raw is None:
             raise RuntimeFault("NOT_FOUND", f"Vault '{vault_id}' was not found.")
+        record = _coerce_vault_record(raw)
+        if record["encrypted"] and (from_legacy or "rootSalt" in raw or "saltB64" not in record["passcodeKdf"]):
+            raise RuntimeFault(
+                "LEGACY_VAULT",
+                "This encrypted vault uses an older storage format. Its data is intact. "
+                "Use the original FortWeb version to access its identifiers, or create a new vault for new identifiers.",
+            )
         state = await open_vault_state(record, passcode=params.get("passcode"))
         return _vault_summary(state)
 

@@ -1658,9 +1658,9 @@ async def _verify_mailbox_introduction(raw, mailbox, *, recipient=None):
         return _MemoryStorage()
 
     name = f"fortweb-mailbox-readback-{uuid4().hex}"
-    reader = (await vaulting._build_vault_state({
-        "storageName": name, "rootSalt": vaulting._generate_root_salt(),
-    }, storage_opener=open_memory_storage))["hby"]
+    reader = (await vaulting._build_vault_state(
+        {"storageName": name}, storage_opener=open_memory_storage,
+    ))["hby"]
     try:
         _parse_mailbox_introduction(reader, raw)
         eid, url = mailbox["eid"], mailbox["url"]

@@ -98,7 +98,7 @@ export function renderUnlockPage({ vault, onOpenVault }: UnlockPageProps) {
 
             title.textContent = `Open ${vault.alias}`;
             meta.textContent = [
-                vault.storageName || "Browser-safe vault",
+                "Browser-safe vault",
                 `Created ${formatDateLabel(vault.createdAt)}`,
                 `2FA ${vault.otpConfigured ? "configured" : "deferred"}`,
             ].join(" · ");

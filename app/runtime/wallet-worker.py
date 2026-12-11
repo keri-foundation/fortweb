@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 from uuid import uuid4
 
 import js
+from pyodide.ffi import create_proxy
 
 import ipex_wallet
 import mailbox_transport
@@ -28,18 +29,11 @@ warnings.filterwarnings("ignore", category=SyntaxWarning, module=r"^hio(\.|$)")
 
 
 WALLET_STORAGE_PREFIX = "fortweb-vault-"
-REGISTRY_NAME = "fortweb-vault-registry"
-REGISTRY_STORE = "vaults."
-LEGACY_ROOT_SALT = "0AAwMTIzNDU2Nzg5YWJjZGVm"
+REGISTRY_NAME = "fortweb-vault-registry-v2"
+LEGACY_REGISTRY_NAME = "fortweb-vault-registry"
+LEGACY_REGISTRY_STORE = "vaults."
 REQUEST_KIND = "fortweb.runtime.request"
 RESPONSE_KIND = "fortweb.runtime.response"
-PASSCODE_KDF_DEFAULTS = {
-    "algorithm": "argon2id13",
-    "salt": "NHCtv3Actrddf8jC",
-    "opslimit": 2,
-    "memlimit": 67_108_864,
-    "outlen": 16,
-}
 ALLOWED_METHODS = {
     "vaults.list",
     "vaults.create",
@@ -135,7 +129,6 @@ def _load_modules():
             "kering": importlib.import_module("keri.kering"),
             "coring": importlib.import_module("keri.core.coring"),
             "exchanging": importlib.import_module("keri.peer.exchanging"),
-            "signing": importlib.import_module("keri.core.signing"),
         }
     return _MODULES
 
@@ -171,8 +164,14 @@ class _WorkerStorage:
             raise TypeError(f"Worker storage requires string values, got {type(value)}")
         self._handle.set(key, value)
 
+    def values(self):
+        return list(self._handle.values())
+
     async def sync(self):
         await self._handle.sync()
+
+    async def close(self):
+        await self._handle.close()
 
 
 async def _open_worker_storage(namespace):
@@ -350,9 +349,8 @@ vaulting.configure_runtime(
     storage_opener=_open_worker_storage,
     wallet_storage_prefix=WALLET_STORAGE_PREFIX,
     registry_name=REGISTRY_NAME,
-    registry_store=REGISTRY_STORE,
-    legacy_root_salt=LEGACY_ROOT_SALT,
-    passcode_kdf_defaults=PASSCODE_KDF_DEFAULTS,
+    legacy_registry_name=LEGACY_REGISTRY_NAME,
+    legacy_registry_store=LEGACY_REGISTRY_STORE,
     default_settings=DEFAULT_SETTINGS,
     kf_state_subdb=KF_STATE_SUBDB,
 )
@@ -565,11 +563,45 @@ def _ipex_mailbox_route(hab, recipient):
     raise RuntimeFault("BAD_CONFIG", "Resolve the recipient's published mailbox OOBI first.")
 
 
+async def _create_vault_with_lock(locks, params):
+    # Serialize alias checks across tabs when Web Locks are available;
+    # per-vault registry keys still prevent overwrites without a lock.
+    result = None
+    error = None
+    ran = False
+
+    async def locked(_lock):
+        nonlocal result, error, ran
+        ran = True
+        try:
+            result = await vaulting.dispatch("vaults.create", params)
+        except Exception as exc:
+            error = exc
+
+    callback = create_proxy(locked)
+    try:
+        try:
+            await locks.request(REGISTRY_NAME, callback)
+        except Exception as exc:
+            if not ran and getattr(exc, "name", "") == "SecurityError":
+                return await vaulting.dispatch("vaults.create", params)
+            raise
+    finally:
+        callback.destroy()
+    if error is not None:
+        raise error
+    return result
+
+
 async def _dispatch(method: str, params: dict):
     if method in ("credentials.issue", "credentials.reviewIssuance") or method.startswith("ipex."):
         return await _ipex_dispatch(method, params)
     previous = vaulting._STATE
     try:
+        if method == "vaults.create":
+            locks = getattr(getattr(js, "navigator", None), "locks", None)
+            if locks is not None:
+                return await _create_vault_with_lock(locks, params)
         dispatch = onboarding.dispatch if method.startswith("kf.") else vaulting.dispatch
         return await dispatch(method, params)
     finally:

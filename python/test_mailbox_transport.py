@@ -193,7 +193,11 @@ class MailboxTest(unittest.IsolatedAsyncioTestCase):
         stub_js = SimpleNamespace(location=SimpleNamespace(origin="http://127.0.0.1:8040"),
                                   self=SimpleNamespace(postMessage=lambda _msg: None))
         stub_polyscript = SimpleNamespace(config=SimpleNamespace(to_py=lambda: {}))
-        with patch.dict(sys.modules, js=stub_js, polyscript=stub_polyscript):
+        with patch.dict(sys.modules, {
+            "js": stub_js,
+            "polyscript": stub_polyscript,
+            "pyodide.ffi": SimpleNamespace(create_proxy=None),
+        }):
             spec = importlib.util.spec_from_file_location("fortweb_wallet_worker_test", worker_path)
             worker = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(worker)

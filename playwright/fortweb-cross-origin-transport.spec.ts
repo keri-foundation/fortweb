@@ -142,9 +142,8 @@ def _configure():
         storage_opener=None,
         wallet_storage_prefix="fortweb-transport-test",
         registry_name="fortweb-transport-test-registry",
-        registry_store="registry",
-        legacy_root_salt="",
-        passcode_kdf_defaults={},
+        legacy_registry_name="",
+        legacy_registry_store="vaults.",
         default_settings={},
         kf_state_subdb="kf.",
     )

@@ -191,7 +191,6 @@ class MailboxProvisioningTest(unittest.IsolatedAsyncioTestCase):
             closed.append((hby, clear))
 
         self.onboarding.vaulting._build_vault_state = build_vault_state
-        self.onboarding.vaulting._generate_root_salt = lambda: "salt"
         self.onboarding.vaulting.close_habery = close_habery
         self.onboarding._parse_mailbox_introduction = lambda _hby, _raw: None
 
